@@ -106,6 +106,28 @@ func NewTmuxAgentHandlerWithSocket(socket string) *TmuxAgentHandler {
 	}
 }
 
+// emitTmuxPasteFailure appends a tmux_paste_failure progress event with the
+// standard contract fields, merging caller-supplied extras. No-op when exec
+// or exec.Engine is nil. Sole emission site for the failure event family —
+// downstream telemetry consumers can grep for callers of this helper to
+// audit failure-class coverage.
+func emitTmuxPasteFailure(exec *engine.Execution, subtype, nodeID, toolName, sessionName string, extras map[string]any) {
+	if exec == nil || exec.Engine == nil {
+		return
+	}
+	event := map[string]any{
+		"event":   "tmux_paste_failure",
+		"subtype": subtype,
+		"node_id": nodeID,
+		"tool":    toolName,
+		"session": sessionName,
+	}
+	for k, v := range extras {
+		event[k] = v
+	}
+	exec.Engine.AppendProgress(event)
+}
+
 // UsesFidelity implements engine.FidelityAwareHandler.
 func (h *TmuxAgentHandler) UsesFidelity() bool { return true }
 
@@ -143,15 +165,9 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 		// `unknown_prompt_mode`, deterministic). No tmux session has been
 		// created yet, so cleanup is vacuous.
 		failureReason := fmt.Sprintf("unknown PromptMode %q for tool %q (expected \"arg\" or \"tmux_paste\")", effectiveMode, toolName)
-		if exec != nil && exec.Engine != nil {
-			exec.Engine.AppendProgress(map[string]any{
-				"event":   "tmux_paste_failure",
-				"subtype": "unknown_prompt_mode",
-				"node_id": node.ID,
-				"tool":    toolName,
-				"mode":    effectiveMode,
-			})
-		}
+		emitTmuxPasteFailure(exec, "unknown_prompt_mode", node.ID, toolName, "", map[string]any{
+			"mode": effectiveMode,
+		})
 		return runtime.Outcome{
 			Status:        runtime.StatusFail,
 			FailureReason: failureReason,
@@ -409,16 +425,9 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 	command := tmpl.BuildCommandWithMode("", workDir, modelID, effectiveMode)
 	if _, err := h.Tmux.CreateSession(sessionName, workDir, command, env); err != nil {
 		failureReason := fmt.Sprintf("create tmux session: %v", err)
-		if exec != nil && exec.Engine != nil {
-			exec.Engine.AppendProgress(map[string]any{
-				"event":   "tmux_paste_failure",
-				"subtype": "create_session_failed",
-				"node_id": node.ID,
-				"tool":    toolName,
-				"session": sessionName,
-				"error":   err.Error(),
-			})
-		}
+		emitTmuxPasteFailure(exec, "create_session_failed", node.ID, toolName, sessionName, map[string]any{
+			"error": err.Error(),
+		})
 		return runtime.Outcome{
 			Status:        runtime.StatusFail,
 			FailureReason: failureReason,
@@ -453,17 +462,10 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 			// (ADR-0004 transient_infra row). Tear down the session
 			// before returning so the agent process does not leak.
 			failureReason := fmt.Sprintf("tmux_paste readiness timeout for tool %q: primary=%v; secondary=%v", toolName, primaryErr, secondaryErr)
-			if exec != nil && exec.Engine != nil {
-				exec.Engine.AppendProgress(map[string]any{
-					"event":           "tmux_paste_failure",
-					"subtype":         "ready_timeout",
-					"node_id":         node.ID,
-					"tool":            toolName,
-					"session":         sessionName,
-					"primary_error":   primaryErr.Error(),
-					"secondary_error": secondaryErr.Error(),
-				})
-			}
+			emitTmuxPasteFailure(exec, "ready_timeout", node.ID, toolName, sessionName, map[string]any{
+				"primary_error":   primaryErr.Error(),
+				"secondary_error": secondaryErr.Error(),
+			})
 			_ = h.Tmux.DestroySession(sessionName)
 			return runtime.Outcome{
 				Status:        runtime.StatusFail,
@@ -569,16 +571,9 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 			subtype = "pane_exit_nonzero"
 		}
 		failureReason := fmt.Sprintf("pane process exited with code %d before status sentinel (tool %q)", exitCode, toolName)
-		if exec != nil && exec.Engine != nil {
-			exec.Engine.AppendProgress(map[string]any{
-				"event":     "tmux_paste_failure",
-				"subtype":   subtype,
-				"node_id":   node.ID,
-				"tool":      toolName,
-				"session":   sessionName,
-				"exit_code": exitCode,
-			})
-		}
+		emitTmuxPasteFailure(exec, subtype, node.ID, toolName, sessionName, map[string]any{
+			"exit_code": exitCode,
+		})
 		_ = h.Tmux.DestroySession(sessionName)
 		return runtime.Outcome{
 			Status:        runtime.StatusFail,
@@ -603,16 +598,9 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 	if tmpl.EnableReadyProbe {
 		if probeErr := tmux.ProbeREPLReadiness(h.Tmux, sessionName, tmux.AnsiNormalize); probeErr != nil {
 			failureReason := fmt.Sprintf("REPL readiness probe failed for tool %q: %v", toolName, probeErr)
-			if exec != nil && exec.Engine != nil {
-				exec.Engine.AppendProgress(map[string]any{
-					"event":   "tmux_paste_failure",
-					"subtype": "unknown_repl_state",
-					"node_id": node.ID,
-					"tool":    toolName,
-					"session": sessionName,
-					"error":   probeErr.Error(),
-				})
-			}
+			emitTmuxPasteFailure(exec, "unknown_repl_state", node.ID, toolName, sessionName, map[string]any{
+				"error": probeErr.Error(),
+			})
 			_ = h.Tmux.DestroySession(sessionName)
 			return runtime.Outcome{
 				Status:        runtime.StatusFail,
@@ -638,16 +626,9 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 		_ = os.WriteFile(filepath.Join(stageDir, "prompt.md"), []byte(prompt), 0o644)
 	}
 	if pasteErr := h.Tmux.SendInputBracketed(sessionName, prompt); pasteErr != nil {
-		if exec != nil && exec.Engine != nil {
-			exec.Engine.AppendProgress(map[string]any{
-				"event":   "tmux_paste_failure",
-				"subtype": "send_paste_failed",
-				"node_id": node.ID,
-				"tool":    toolName,
-				"session": sessionName,
-				"error":   pasteErr.Error(),
-			})
-		}
+		emitTmuxPasteFailure(exec, "send_paste_failed", node.ID, toolName, sessionName, map[string]any{
+			"error": pasteErr.Error(),
+		})
 		_ = h.Tmux.DestroySession(sessionName)
 		return runtime.Outcome{
 			Status:        runtime.StatusFail,
@@ -733,18 +714,12 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 	}
 	// Failure arms — classify per ADR-0004.
 	classification := classifyWaitResult(wait, overallTimeout, toolName)
-	if classification.EmitMechanism && exec != nil && exec.Engine != nil {
-		event := map[string]any{
-			"event":   "tmux_paste_failure",
-			"subtype": classification.Subtype,
-			"node_id": node.ID,
-			"tool":    toolName,
-			"session": sessionName,
-		}
+	if classification.EmitMechanism {
+		var extras map[string]any
 		if v, ok := classification.MetaExtras["exit_code"]; ok {
-			event["exit_code"] = v
+			extras = map[string]any{"exit_code": v}
 		}
-		exec.Engine.AppendProgress(event)
+		emitTmuxPasteFailure(exec, classification.Subtype, node.ID, toolName, sessionName, extras)
 	}
 	meta := map[string]any{
 		"failure_class":   classification.FailureClass,
