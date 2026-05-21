@@ -201,6 +201,16 @@ case "$mode" in
     printf '%s\n' "$promptPrefix" > /dev/tty
     while true; do sleep 1; done ;;
 
+  ready_then_idle_no_status)
+    # AC-9 sentinel_missing — prints PromptPrefix on its own line (so both
+    # WaitForReady and WaitForIdle's PromptPrefix detector latch), then idles
+    # forever without writing KILROY_STAGE_STATUS_PATH. The handler's race
+    # loop must classify the idle-without-sentinel outcome as deterministic /
+    # sentinel_missing per ADR-0004 (architecture-design.md §5.1 condition B).
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b\n' "${promptPrefix}" > /dev/tty
+    while true; do sleep 1; done ;;
+
   *)
     printf 'fake-claude: unknown mode=%s\n' "$mode" >&2
     exit 99 ;;

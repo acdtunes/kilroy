@@ -251,7 +251,8 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 			// preserved: when KILROY_STAGE_STATUS_PATH is missing, this check
 			// returns "" and we fall through to pane_exit_pre_status as before.
 			if exitCode == 0 {
-				if status, ok := tryReadStageStatus(exec); ok && strings.EqualFold(strings.TrimSpace(status), "success") {
+				preExitStatus := tryReadStageStatus(exec)
+				if preExitStatus.Present && !preExitStatus.ParseError && !preExitStatus.InvalidEnum && strings.EqualFold(preExitStatus.Status, "success") {
 					capturedOutput, _ := h.Tmux.CaptureOutput(sessionName, 0)
 					stageDir := ""
 					if exec != nil && exec.LogsRoot != "" {
@@ -385,51 +386,167 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 		// because they consume input via PTY events, not raw stdin reads, so
 		// this is safe.
 		_ = h.Tmux.SendKeys(sessionName, "C-d")
-		// Poll the status sentinel + pane exit until ONE wins, bounded by
-		// overall handler timeout. Minimum race: condition 1 (sentinel
-		// present + parses → success) and condition 4 (pane exit → outcome
-		// depends on sentinel state). Full race (idle_no_sentinel + bd
-		// secondary signal) lands in 02-25.
+		// Race loop (waitForStatusFile) — see ADDENDUM-handler-race-loop.md.
+		// Each iteration considers 5 mutually exclusive resolutions:
+		//   1. sentinel present + parses        → success / fail per payload
+		//   2. bd show <bead> reports closed    → success (no sentinel needed)
+		//   3. idle without sentinel            → deterministic / sentinel_missing
+		//   4. pane process exit                → pane_exit_{nonzero,pre_status}
+		//   5. overall deadline exceeded        → transient_infra / overall_timeout
+		// Plus: parse errors retry once after 100ms (ADR-0002 atomic-write
+		// retry policy); after retry still failing → status_parse_error.
 		const (
-			sentinelPollInterval = 100 * time.Millisecond
-			sentinelMaxWait      = 30 * time.Second
+			sentinelPollInterval     = 100 * time.Millisecond
+			sentinelMaxWait          = 30 * time.Second
+			parseErrorRetryBackoff   = 100 * time.Millisecond
+			idleConsecutivePollLimit = 8 // ~800ms of prompt-prefix-only polls => idle
 		)
 		overallTimeout := h.Timeout
 		if overallTimeout <= 0 || overallTimeout > sentinelMaxWait {
 			overallTimeout = sentinelMaxWait
 		}
 		sentinelDeadline := time.Now().Add(overallTimeout)
+		// Bead-id is the secondary completion signal per ADDENDUM condition 2.
+		// Pulled from exec.Engine.Options.Labels["bead"] when present; absent
+		// → secondary signal gracefully skipped.
+		beadID := ""
+		if exec != nil && exec.Engine != nil {
+			if labels := exec.Engine.Options.Labels; labels != nil {
+				beadID = strings.TrimSpace(labels["bead"])
+			}
+		}
 		var (
-			sentinelStatus  string
-			sentinelOK      bool
-			panePostPasteDead bool
+			finalStatus           stageStatusReadOutcome
+			finalStatusSet        bool
+			panePostPasteDead     bool
 			panePostPasteExitCode int
+			idlePollCount         int
+			idleDetected          bool
+			parseErrorRetryDone   bool
+			beadCloseDetected     bool
+			deadlineExceeded      bool
 		)
+		// Configure prompt-prefix probe used for idle detection (condition 3).
+		// Idle = consecutive polls where the pane shows PromptPrefix and no
+		// busy indicators, and no sentinel has appeared. The probe is cheap
+		// (one capture-pane per poll) so we run it inline.
+		busyIndicators := tmpl.BusyIndicators
+		promptPrefix := tmpl.PromptPrefix
 		for time.Now().Before(sentinelDeadline) {
-			if s, ok := tryReadStageStatus(exec); ok {
-				sentinelStatus = s
-				sentinelOK = true
+			// Condition 1: read the sentinel.
+			readout := tryReadStageStatus(exec)
+			if readout.Present {
+				if readout.ParseError {
+					// AC-10 retry once after 100ms before classifying.
+					if !parseErrorRetryDone {
+						parseErrorRetryDone = true
+						time.Sleep(parseErrorRetryBackoff)
+						retry := tryReadStageStatus(exec)
+						if retry.Present && !retry.ParseError {
+							finalStatus = retry
+							finalStatusSet = true
+							break
+						}
+						// Still bad after retry — record and break with parse error.
+						finalStatus = retry
+						if !finalStatus.Present {
+							finalStatus = readout
+						}
+						finalStatusSet = true
+						break
+					}
+					// Already retried once; record and break.
+					finalStatus = readout
+					finalStatusSet = true
+					break
+				}
+				if readout.InvalidEnum {
+					// AC-10d invalid enum → treat as parse error, retry once.
+					if !parseErrorRetryDone {
+						parseErrorRetryDone = true
+						time.Sleep(parseErrorRetryBackoff)
+						retry := tryReadStageStatus(exec)
+						if retry.Present && !retry.ParseError && !retry.InvalidEnum {
+							finalStatus = retry
+							finalStatusSet = true
+							break
+						}
+					}
+					finalStatus = readout
+					finalStatusSet = true
+					break
+				}
+				finalStatus = readout
+				finalStatusSet = true
 				break
 			}
+			// Condition 2: bd-close secondary signal (graceful skip if no beadID).
+			if beadID != "" {
+				if status, ok := tryReadBeadStatus(beadID); ok && strings.EqualFold(status, "closed") {
+					beadCloseDetected = true
+					break
+				}
+			}
+			// Condition 4: pane process exit.
 			if h.Tmux.CheckHealth(sessionName) == tmux.PaneDead {
 				panePostPasteDead = true
 				panePostPasteExitCode = h.Tmux.PaneExitStatus(sessionName)
-				// Sentinel may have been written just before the pane exited;
-				// one more read to win the race.
-				if s, ok := tryReadStageStatus(exec); ok {
-					sentinelStatus = s
-					sentinelOK = true
+				// Sentinel may have been written just before exit; final read.
+				retry := tryReadStageStatus(exec)
+				if retry.Present && !retry.ParseError && !retry.InvalidEnum {
+					finalStatus = retry
+					finalStatusSet = true
 				}
 				break
 			}
+			// Condition 3: idle detection (only if no sentinel yet). Pane
+			// shows PromptPrefix and no busy indicator for N consecutive
+			// polls → declare idle and break with sentinel_missing.
+			lines, _ := h.Tmux.CaptureLines(sessionName, 30)
+			if hasBusyIndicatorLines(lines, busyIndicators) {
+				idlePollCount = 0
+			} else if promptPrefix != "" && hasPromptPrefixLines(lines, promptPrefix) {
+				idlePollCount++
+				if idlePollCount >= idleConsecutivePollLimit {
+					idleDetected = true
+					break
+				}
+			} else {
+				idlePollCount = 0
+			}
 			time.Sleep(sentinelPollInterval)
+		}
+		if !finalStatusSet && !panePostPasteDead && !idleDetected && !beadCloseDetected {
+			deadlineExceeded = true
 		}
 		capturedOutput, _ := h.Tmux.CaptureOutput(sessionName, 0)
 		if stageDir != "" && strings.TrimSpace(capturedOutput) != "" {
 			_ = os.WriteFile(filepath.Join(stageDir, "response.md"), []byte(capturedOutput), 0o644)
 		}
 		_ = h.Tmux.DestroySession(sessionName)
-		if sentinelOK && strings.EqualFold(strings.TrimSpace(sentinelStatus), "success") {
+		// === Resolution dispatch ===
+		// Success arms first.
+		if beadCloseDetected {
+			if exec != nil && exec.Engine != nil {
+				exec.Engine.AppendProgress(map[string]any{
+					"event":   "tmux_paste_completion_via_bead_close",
+					"subtype": "bead_close",
+					"node_id": node.ID,
+					"tool":    toolName,
+					"session": sessionName,
+					"bead_id": beadID,
+				})
+			}
+			return runtime.Outcome{
+				Status: runtime.StatusSuccess,
+				Notes:  fmt.Sprintf("agent completed via tmux_paste (bd-close fallback) (%s)", toolName),
+				ContextUpdates: map[string]any{
+					"last_stage":    node.ID,
+					"last_response": engine.Truncate(capturedOutput, 200),
+				},
+			}, nil
+		}
+		if finalStatusSet && !finalStatus.ParseError && !finalStatus.InvalidEnum && strings.EqualFold(finalStatus.Status, "success") {
 			if exec != nil && exec.Engine != nil {
 				exec.Engine.AppendProgress(map[string]any{
 					"event":      "tmux_paste_success",
@@ -449,41 +566,96 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 				},
 			}, nil
 		}
-		// Either sentinel was non-success or didn't appear before the pane
-		// exited / overall timeout fired. Classify per ADR-0004.
-		subtype := "idle_no_sentinel"
-		failureReason := fmt.Sprintf("agent did not produce a parseable success sentinel for tool %q within %s", toolName, overallTimeout)
-		if panePostPasteDead {
+		// Failure arms — classify per ADR-0004.
+		var (
+			subtype        string
+			failureClass   string
+			failureReason  string
+			emitMechanism  bool // true → emit tmux_paste_failure event
+			metaExtras     = map[string]any{}
+		)
+		switch {
+		case finalStatusSet && finalStatus.InvalidEnum:
+			// AC-10d invalid enum.
+			subtype = "status_parse_error"
+			failureClass = "deterministic"
+			failureReason = fmt.Sprintf("agent sentinel contained invalid status value %q for tool %q", finalStatus.Status, toolName)
+			emitMechanism = true
+		case finalStatusSet && finalStatus.ParseError:
+			// AC-10 / AC-10c persistent parse error.
+			subtype = "status_parse_error"
+			failureClass = "deterministic"
+			failureReason = fmt.Sprintf("agent sentinel did not parse as JSON or was missing required status field for tool %q", toolName)
+			emitMechanism = true
+		case finalStatusSet && (strings.EqualFold(finalStatus.Status, "fail") || strings.EqualFold(finalStatus.Status, "failure")):
+			// AC-10e / AC-10f agent-reported fail. NOT a mechanism failure;
+			// no tmux_paste_failure event. Honor agent payload.
+			subtype = strings.TrimSpace(finalStatus.FailureSubtype)
+			failureClass = strings.TrimSpace(finalStatus.FailureClass)
+			if failureClass == "" {
+				failureClass = "deterministic"
+			}
+			if reason := strings.TrimSpace(finalStatus.FailureReason); reason != "" {
+				failureReason = reason
+			} else {
+				failureReason = fmt.Sprintf("agent reported %s without a failure_reason (tool %q)", strings.ToLower(finalStatus.Status), toolName)
+			}
+			emitMechanism = false
+		case panePostPasteDead:
 			if panePostPasteExitCode > 0 {
 				subtype = "pane_exit_nonzero"
 			} else {
 				subtype = "pane_exit_pre_status"
 			}
+			failureClass = "deterministic"
 			failureReason = fmt.Sprintf("pane process exited with code %d before producing a success sentinel (tool %q)", panePostPasteExitCode, toolName)
-		} else if sentinelOK {
-			subtype = "status_non_success"
-			failureReason = fmt.Sprintf("agent sentinel reported status %q (not success) for tool %q", sentinelStatus, toolName)
+			emitMechanism = true
+			metaExtras["exit_code"] = panePostPasteExitCode
+		case idleDetected:
+			// AC-9 sentinel_missing.
+			subtype = "sentinel_missing"
+			failureClass = "deterministic"
+			failureReason = fmt.Sprintf("agent went idle without producing the status sentinel (tool %q)", toolName)
+			emitMechanism = true
+		case deadlineExceeded:
+			// AC-11 overall_timeout — pane still alive at deadline.
+			subtype = "overall_timeout"
+			failureClass = "transient_infra"
+			failureReason = fmt.Sprintf("overall handler deadline (%s) exceeded before completion signal (tool %q)", overallTimeout, toolName)
+			emitMechanism = true
+		default:
+			// Defensive fallback — should not be reachable.
+			subtype = "sentinel_missing"
+			failureClass = "deterministic"
+			failureReason = fmt.Sprintf("waitForStatusFile race exited without classification for tool %q", toolName)
+			emitMechanism = true
 		}
-		if exec != nil && exec.Engine != nil {
-			exec.Engine.AppendProgress(map[string]any{
-				"event":     "tmux_paste_failure",
-				"subtype":   subtype,
-				"node_id":   node.ID,
-				"tool":      toolName,
-				"session":   sessionName,
-				"exit_code": panePostPasteExitCode,
-			})
+		if emitMechanism && exec != nil && exec.Engine != nil {
+			event := map[string]any{
+				"event":   "tmux_paste_failure",
+				"subtype": subtype,
+				"node_id": node.ID,
+				"tool":    toolName,
+				"session": sessionName,
+			}
+			if v, ok := metaExtras["exit_code"]; ok {
+				event["exit_code"] = v
+			}
+			exec.Engine.AppendProgress(event)
+		}
+		meta := map[string]any{
+			"failure_class":   failureClass,
+			"failure_subtype": subtype,
+		}
+		for k, v := range metaExtras {
+			meta[k] = v
 		}
 		return runtime.Outcome{
 			Status:        runtime.StatusFail,
 			FailureReason: failureReason,
-			Meta: map[string]any{
-				"failure_class":   "deterministic",
-				"failure_subtype": subtype,
-				"exit_code":       panePostPasteExitCode,
-			},
+			Meta:          meta,
 			ContextUpdates: map[string]any{
-				"failure_class": "deterministic",
+				"failure_class": failureClass,
 				"last_stage":    node.ID,
 			},
 		}, nil
@@ -790,47 +962,164 @@ func (h *TmuxAgentHandler) handleStartupDialog(session string, dialog templates.
 	}
 }
 
+// stageStatusReadOutcome classifies one read of the stage status sentinel.
+// The race loop in Execute uses this richer return shape to distinguish
+// "file missing" (keep polling) from "file present but unparseable" (retry
+// once then classify status_parse_error) from "valid payload" (commit
+// success/fail per the parsed status).
+type stageStatusReadOutcome struct {
+	// Present means at least one of primary/fallback existed on disk at
+	// read time. False means the file is still missing (keep polling).
+	Present bool
+	// ParseError is set when Present is true but JSON unmarshal failed OR
+	// the schema-required "status" field is missing/empty. Callers should
+	// retry once after a short backoff before classifying status_parse_error.
+	ParseError bool
+	// InvalidEnum is set when the file parsed and "status" is non-empty but
+	// not one of the recognized values {success, fail, failure}. Treated as
+	// status_parse_error (deterministic) per ADR-0004 row.
+	InvalidEnum bool
+	// Status is the raw "status" field from the parsed payload. Non-empty
+	// only when ParseError is false.
+	Status string
+	// FailureReason is the optional "failure_reason" field from the parsed
+	// payload. Surfaced into Outcome.FailureReason for agent-reported fails.
+	FailureReason string
+	// FailureSubtype is the optional "failure_subtype" field from the
+	// parsed payload. Surfaced into Outcome.Meta for agent-reported fails.
+	FailureSubtype string
+	// FailureClass is the optional "failure_class" field from the parsed
+	// payload. When empty, defaults to "deterministic" per ADR-0004.
+	FailureClass string
+	// SourcePath is the absolute path the read came from (primary or
+	// fallback). Useful for telemetry/debugging.
+	SourcePath string
+}
+
 // tryReadStageStatus attempts to read and parse the stage status sentinel
-// written by the agent to $KILROY_STAGE_STATUS_PATH. Returns (status, true)
-// when the file exists and JSON-decodes with a non-empty "status" field;
-// returns ("", false) otherwise. This is a minimal forward-port of the
-// success-arm logic that ADDENDUM-handler-race-loop.md mandates for step
-// 02-25's full `waitForStatusFile` race; here it lets the tmux_paste arm
-// recognize a successful agent that wrote the sentinel and then exited
-// cleanly (the most common happy path for CLI agents in --print mode).
+// written by the agent. It checks $KILROY_STAGE_STATUS_PATH (primary) first
+// and falls back to $KILROY_STAGE_STATUS_FALLBACK_PATH only when the primary
+// is missing — this is the worktree-primary-wins precedence required by
+// AC-12c (see ADDENDUM-handler-race-loop.md condition 1). Lenient JSON
+// unmarshal (extras ignored, AC-10g).
 //
-// Returns false on:
-//   - exec or exec.WorktreeDir empty
-//   - status path inaccessible (file missing or read error)
-//   - JSON parse failure or empty "status" field
-//
-// The decision NOT to consult the fallback path or to race against
-// $KILROY_STAGE_STATUS_FALLBACK_PATH here is deliberate: those concerns
-// belong in step 02-25's full implementation. Only the primary path is
-// honored to keep this addition strictly bounded.
-func tryReadStageStatus(exec *engine.Execution) (string, bool) {
+// Returns a stageStatusReadOutcome carrying:
+//   - Present=false when neither path exists (keep polling).
+//   - Present=true, ParseError=true when file exists but unparseable or
+//     missing required "status" field (AC-10/AC-10c). Caller retries.
+//   - Present=true, InvalidEnum=true when status field is unrecognized (AC-10d).
+//   - Present=true, ParseError=false, Status="success" on happy path.
+//   - Present=true, ParseError=false, Status="fail"|"failure" + FailureReason
+//     and FailureSubtype for agent-reported fail (AC-10e/AC-10f).
+func tryReadStageStatus(exec *engine.Execution) stageStatusReadOutcome {
 	if exec == nil || strings.TrimSpace(exec.WorktreeDir) == "" {
-		return "", false
+		return stageStatusReadOutcome{}
 	}
 	contract := engine.BuildStageStatusContract(exec.WorktreeDir)
-	primaryPath := contract.PrimaryPath
-	if primaryPath == "" {
+	// Worktree-primary-wins precedence per AC-12c: prefer primary if it
+	// exists on disk, otherwise consult the fallback path. Both being
+	// absent → Present=false (keep polling).
+	primaryPath := strings.TrimSpace(contract.PrimaryPath)
+	fallbackPath := strings.TrimSpace(contract.FallbackPath)
+	var (
+		data       []byte
+		sourcePath string
+		readErr    error
+	)
+	if primaryPath != "" {
+		if d, err := os.ReadFile(primaryPath); err == nil {
+			data = d
+			sourcePath = primaryPath
+		} else {
+			readErr = err
+		}
+	}
+	if data == nil && fallbackPath != "" {
+		if d, err := os.ReadFile(fallbackPath); err == nil {
+			data = d
+			sourcePath = fallbackPath
+			readErr = nil
+		} else if readErr == nil {
+			readErr = err
+		}
+	}
+	if data == nil {
+		// Neither path readable → not present yet.
+		_ = readErr
+		return stageStatusReadOutcome{}
+	}
+	// File exists; try to parse leniently.
+	var payload struct {
+		Status         string `json:"status"`
+		FailureReason  string `json:"failure_reason"`
+		FailureSubtype string `json:"failure_subtype"`
+		FailureClass   string `json:"failure_class"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return stageStatusReadOutcome{Present: true, ParseError: true, SourcePath: sourcePath}
+	}
+	status := strings.TrimSpace(payload.Status)
+	if status == "" {
+		// Schema-required field missing or empty (AC-10c).
+		return stageStatusReadOutcome{Present: true, ParseError: true, SourcePath: sourcePath}
+	}
+	lowered := strings.ToLower(status)
+	switch lowered {
+	case "success", "fail", "failure":
+		return stageStatusReadOutcome{
+			Present:        true,
+			Status:         status,
+			FailureReason:  strings.TrimSpace(payload.FailureReason),
+			FailureSubtype: strings.TrimSpace(payload.FailureSubtype),
+			FailureClass:   strings.TrimSpace(payload.FailureClass),
+			SourcePath:     sourcePath,
+		}
+	default:
+		// AC-10d invalid enum.
+		return stageStatusReadOutcome{
+			Present:     true,
+			InvalidEnum: true,
+			Status:      status,
+			SourcePath:  sourcePath,
+		}
+	}
+}
+
+// tryReadBeadStatus shells out to `bd show <beadID> --json` and returns
+// (status, true) when the JSON envelope contains a non-empty "status" field.
+// Used by the race loop as the secondary completion signal per
+// ADDENDUM-handler-race-loop.md condition 2 (bd-close fallback). The probe is
+// best-effort: any error (bd missing, unparseable JSON, missing field) yields
+// ("", false) so callers can continue polling the primary sentinel without
+// disruption.
+func tryReadBeadStatus(beadID string) (string, bool) {
+	id := strings.TrimSpace(beadID)
+	if id == "" {
 		return "", false
 	}
-	data, err := os.ReadFile(primaryPath)
+	cmd := exec.Command("bd", "show", id, "--json")
+	out, err := cmd.Output()
 	if err != nil {
 		return "", false
 	}
-	var payload struct {
+	var envelope struct {
 		Status string `json:"status"`
+		// `bd show --json` sometimes nests the issue under a top-level
+		// key. Try both shapes leniently.
+		Issue struct {
+			Status string `json:"status"`
+		} `json:"issue"`
 	}
-	if err := json.Unmarshal(data, &payload); err != nil {
+	if jsonErr := json.Unmarshal(out, &envelope); jsonErr != nil {
 		return "", false
 	}
-	if strings.TrimSpace(payload.Status) == "" {
-		return "", false
+	if s := strings.TrimSpace(envelope.Status); s != "" {
+		return s, true
 	}
-	return payload.Status, true
+	if s := strings.TrimSpace(envelope.Issue.Status); s != "" {
+		return s, true
+	}
+	return "", false
 }
 
 // resolvePerProviderEnvVarName returns the per-provider env-var name used to
@@ -1019,4 +1308,38 @@ func firstLine(s string) string {
 		return s[:i]
 	}
 	return s
+}
+
+// hasPromptPrefixLines mirrors tmux/output.go::hasPromptPrefix for use in
+// the handler's race loop idle detector. Inlined to avoid exporting the
+// internal helper from the tmux package; logic is identical (NBSP normalize
+// + HasPrefix on each line).
+func hasPromptPrefixLines(lines []string, prefix string) bool {
+	if prefix == "" {
+		return false
+	}
+	for _, line := range lines {
+		normalized := strings.ReplaceAll(strings.TrimSpace(line), " ", " ")
+		if strings.HasPrefix(normalized, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasBusyIndicatorLines mirrors tmux/output.go::hasBusyIndicator for use in
+// the handler's race loop idle detector.
+func hasBusyIndicatorLines(lines []string, indicators []string) bool {
+	if len(indicators) == 0 {
+		return false
+	}
+	for _, line := range lines {
+		normalized := strings.ReplaceAll(line, " ", " ")
+		for _, ind := range indicators {
+			if ind != "" && strings.Contains(normalized, ind) {
+				return true
+			}
+		}
+	}
+	return false
 }

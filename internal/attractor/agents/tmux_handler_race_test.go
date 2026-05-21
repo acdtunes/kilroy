@@ -1,0 +1,169 @@
+// Integration tests for the waitForStatusFile race loop in TmuxAgentHandler.
+// Steps 02-25..02-36 of the sling-interactive-tmux DELIVER wave.
+// All tests gated by KILROY_INTEGRATION_TEST=1; pattern mirrors
+// TestPaneExitPreStatus_AC8b_Deterministic.
+package agents
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/danshapiro/kilroy/internal/attractor/agents/templates"
+	"github.com/danshapiro/kilroy/internal/attractor/agents/tmux"
+	"github.com/danshapiro/kilroy/internal/attractor/engine"
+	"github.com/danshapiro/kilroy/internal/attractor/model"
+	"github.com/danshapiro/kilroy/internal/attractor/runtime"
+)
+
+// writeFakeClaudeFixture copies the canonical testdata/fake-claude.sh fixture
+// into dir as an executable named "claude". Shared by all race-loop tests.
+func writeFakeClaudeFixture(t *testing.T, dir string) string {
+	t.Helper()
+	src := filepath.Join("tmux", "testdata", "fake-claude.sh")
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read fake-claude.sh fixture: %v", err)
+	}
+	script := filepath.Join(dir, "claude")
+	if err := os.WriteFile(script, data, 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+	return script
+}
+
+// raceLoopHarness wires up the standard tmux_paste integration test
+// scaffolding shared by AC-9..AC-12c.
+type raceLoopHarness struct {
+	mode           string
+	timeout        time.Duration
+	startupTimeout time.Duration
+	runID          string
+	nodeID         string
+}
+
+// runRaceLoopHarness installs the fake-claude.sh fixture, configures the
+// claude template registry, creates a tmux manager bound to testSocket, and
+// invokes TmuxAgentHandler.Execute against a single-node graph.
+// Returns the outcome, the captured progress events, and the expected
+// tmux session name (for leak detection).
+func runRaceLoopHarness(t *testing.T, h raceLoopHarness) (runtime.Outcome, []map[string]any, string) {
+	t.Helper()
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	scriptDir := t.TempDir()
+	fakeScriptPath := writeFakeClaudeFixture(t, scriptDir)
+	t.Setenv("ACD_SLING_FAKE_CLAUDE_MODE", h.mode)
+
+	reg := templates.DefaultRegistry()
+	claudeTmpl := reg.Get("claude")
+	if claudeTmpl == nil {
+		t.Fatalf("registry missing claude template")
+	}
+	claudeTmpl.Binary = fakeScriptPath
+	if h.startupTimeout > 0 {
+		claudeTmpl.StartupTimeout = h.startupTimeout
+	} else {
+		claudeTmpl.StartupTimeout = 5 * time.Second
+	}
+	reg.Register(*claudeTmpl)
+
+	_ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+	mgr := tmux.NewManager(testSocket)
+	t.Cleanup(func() { _ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run() })
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   h.timeout,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+	nodeID := h.nodeID
+	if nodeID == "" {
+		nodeID = "race_node"
+	}
+	runID := h.runID
+	if runID == "" {
+		runID = "race-run"
+	}
+
+	node := model.NewNode(nodeID)
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt"] = "race-loop harness test prompt"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			LogsRoot: logsRoot,
+			Options:  engine.RunOptions{RunID: runID},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	events := readProgressEvents(t, logsRoot)
+	return outcome, events, buildSessionName(runID, nodeID)
+}
+
+func assertSessionDestroyed(t *testing.T, sessionName string) {
+	t.Helper()
+	out, _ := exec.Command("tmux", "-u", "-L", testSocket, "list-sessions", "-F", "#{session_name}").CombinedOutput()
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(line) == sessionName {
+			t.Errorf("tmux session %q exists after Execute returned; expected handler to destroy session", sessionName)
+		}
+	}
+}
+
+// TestSentinelMissing_AC9_IdleNoSentinel exercises step 02-25 AC-9: when the
+// agent prints PromptPrefix and idles forever without writing the status
+// sentinel, the handler's waitForStatusFile race loop MUST detect idle
+// (PromptPrefix on its own line, no busy indicator, N consecutive polls) and
+// classify as deterministic / sentinel_missing per ADR-0004 condition B.
+func TestSentinelMissing_AC9_IdleNoSentinel(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	outcome, events, sessionName := runRaceLoopHarness(t, raceLoopHarness{
+		mode:    "ready_then_idle_no_status",
+		timeout: 5 * time.Second,
+		runID:   "ac9-int",
+		nodeID:  "ac9_node",
+	})
+	if outcome.Status != runtime.StatusFail {
+		t.Fatalf("status = %q, want StatusFail (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+	if got, want := outcome.Meta["failure_class"], "deterministic"; got != want {
+		t.Errorf("Meta[failure_class] = %v, want %q", got, want)
+	}
+	if got, want := outcome.Meta["failure_subtype"], "sentinel_missing"; got != want {
+		t.Errorf("Meta[failure_subtype] = %v, want %q", got, want)
+	}
+	var found bool
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "sentinel_missing" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("progress.ndjson missing {event:tmux_paste_failure, subtype:sentinel_missing}; got %d events", len(events))
+	}
+	assertSessionDestroyed(t, sessionName)
+}
