@@ -131,6 +131,26 @@ func assertSessionDestroyed(t *testing.T, sessionName string) {
 	}
 }
 
+// TestFallbackPath_AC12b exercises step 02-35 AC-12b: when the agent writes
+// the success sentinel to KILROY_STAGE_STATUS_FALLBACK_PATH (primary stays
+// missing), the race loop reads the fallback and treats as success.
+// A-C5/B-CRIT-5 fallback-path coverage.
+func TestFallbackPath_AC12b(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	outcome, _, sessionName := runRaceLoopHarness(t, raceLoopHarness{
+		mode:    "ready_then_write_success_to_fallback_path",
+		timeout: 5 * time.Second,
+		runID:   "ac12b-int",
+		nodeID:  "ac12b_node",
+	})
+	if outcome.Status != runtime.StatusSuccess {
+		t.Fatalf("status = %q, want StatusSuccess (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+	assertSessionDestroyed(t, sessionName)
+}
+
 // TestAtomicWrite_AC12 exercises step 02-34 AC-12: atomic write (tmp +
 // rename) → handler reads a complete file on the first try → no retry
 // path entered. Validates ADR-0002 atomic-write protocol on the happy path.

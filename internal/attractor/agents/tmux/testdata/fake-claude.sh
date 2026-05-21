@@ -312,6 +312,19 @@ case "$mode" in
     fi
     while true; do sleep 1; done ;;
 
+  ready_then_write_success_to_fallback_path)
+    # AC-12b fallback path success — write success status to
+    # KILROY_STAGE_STATUS_FALLBACK_PATH only (primary stays absent). Handler
+    # must consult fallback when primary missing and treat as success.
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b\n' "${promptPrefix}" > /dev/tty
+    if [[ -n "${KILROY_STAGE_STATUS_FALLBACK_PATH:-}" ]]; then
+      mkdir -p "$(dirname "${KILROY_STAGE_STATUS_FALLBACK_PATH}")" 2>/dev/null || true
+      printf '%s' '{"status":"success"}' > "${KILROY_STAGE_STATUS_FALLBACK_PATH}.tmp"
+      mv "${KILROY_STAGE_STATUS_FALLBACK_PATH}.tmp" "${KILROY_STAGE_STATUS_FALLBACK_PATH}"
+    fi
+    while true; do sleep 1; done ;;
+
   ready_then_write_malformed_persistent)
     # AC-10 status_parse_error persistent — prints PromptPrefix, writes
     # unparseable JSON to KILROY_STAGE_STATUS_PATH, then idles forever. The
