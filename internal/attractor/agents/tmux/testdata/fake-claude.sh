@@ -69,6 +69,34 @@ case "$mode" in
     fi
     exit 0 ;;
 
+  ready_then_echo_broken)
+    # AC-16: stand-in for a BROKEN REPL that fails the R6 probe round trip.
+    # Prints the PromptPrefix so WaitForReady passes, then in raw mode emits
+    # a visible 'X' on a Space byte (instead of the literal space which would
+    # be stripped by tmux's capture-pane as trailing whitespace) and treats
+    # BSpace (0x08) / DEL (0x7f) as a no-op — so the 'X' remains in the pane
+    # after the Space+BSpace round trip. ProbeREPLReadiness compares pane
+    # snapshots before/after the round trip under ansiNormalize; the visible
+    # 'X' makes after != before, which is the falsifiable divergence the
+    # probe must catch (returning `unknown_repl_state`). The script does NOT
+    # write KILROY_STAGE_STATUS_PATH — dispatch must fail at the probe step,
+    # well before any "success" payload would be produced.
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf "${promptPrefix} " > /dev/tty
+    stty raw -echo 2>/dev/null || true
+    while IFS= read -rn1 -d '' byte; do
+      case "$byte" in
+        ' ')
+          printf 'X' > /dev/tty ;;
+        $'\x08'|$'\x7f')
+          : # no-op: BSpace does not cancel; the 'X' remains in the pane.
+          ;;
+        *)
+          printf '%s' "$byte" > /dev/tty ;;
+      esac
+    done
+    exit 0 ;;
+
   echo_argv_then_idle)
     # AC-3 backward-compat for WaitForIdle path — echo argv, print PromptPrefix,
     # then idle indefinitely until the handler destroys the tmux session. Used to

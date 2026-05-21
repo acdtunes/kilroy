@@ -2176,3 +2176,150 @@ func TestREPLReadyProbe_AC15_Positive(t *testing.T) {
 		}
 	}
 }
+
+// TestREPLReadyProbe_AC16_Negative — paired integration for ADR-0005 R6 negative case.
+// Pins the deterministic-failure contract for a BROKEN REPL that fails the
+// Space+BSpace round-trip probe: a fake claude in `ready_then_echo_broken`
+// mode prints '❯ ' (so WaitForReady can pass), then echoes a visible 'X' on
+// Space and treats BSpace as a no-op — leaving 'X' in the pane after the
+// round trip. ProbeREPLReadiness MUST observe the divergence and the handler
+// MUST translate it into:
+//
+//  1. Outcome.Status == StatusFail
+//  2. Meta["failure_class"] == "deterministic"
+//  3. Meta["failure_subtype"] == "unknown_repl_state"
+//  4. The composed prompt's first line is NOT delivered to the pane
+//     (the probe fails BEFORE SendInputBracketed runs).
+//  5. progress.ndjson contains
+//     {"event":"tmux_paste_failure","subtype":"unknown_repl_state", ...}
+//     (ADR-0005 R8 telemetry; the AC's "events.jsonl" terminology refers to
+//     the run's NDJSON progress stream — the same file AC-7 inspects.)
+//  6. The tmux session for this run is destroyed (no leaks).
+//
+// SKIPPED pending full tmux_paste branch wiring (steps 02-21+ WaitForReady +
+// SendInputBracketed + the ProbeREPLReadiness call site in Execute). When
+// upstream lands, remove t.Skip and this test should pass unchanged. Mirrors
+// the SKIP pattern of AC-15 (step 02-38).
+func TestREPLReadyProbe_AC16_Negative(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	t.Skip("blocked on steps 02-21+ (WaitForReady + ProbeREPLReadiness call site in tmux_paste branch); the probe is not yet invoked from Execute")
+
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	// Install the shared fake claude on PATH and select the broken-probe mode.
+	scriptDir := t.TempDir()
+	src := filepath.Join("tmux", "testdata", "fake-claude.sh")
+	srcBytes, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read fake-claude.sh fixture: %v", err)
+	}
+	dst := filepath.Join(scriptDir, "claude")
+	if err := os.WriteFile(dst, srcBytes, 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+	t.Setenv("ACD_SLING_FAKE_CLAUDE_MODE", "ready_then_echo_broken")
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+origPath)
+
+	// Registry-default Claude (PromptMode="tmux_paste") with EnableReadyProbe
+	// flipped on — the override that takes the R6 probe dispatch arm.
+	reg := templates.DefaultRegistry()
+	claudeTmpl := templates.Claude()
+	claudeTmpl.EnableReadyProbe = true
+	reg.Register(claudeTmpl)
+
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	const promptFirstLine = "AC-16 probe negative marker"
+	const runID = "ac16-int"
+	node := model.NewNode("ac16_int_node")
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt"] = promptFirstLine + "\nrest of prompt"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			LogsRoot: logsRoot,
+			Options:  engine.RunOptions{RunID: runID},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	// Assertion 1: Status is fail.
+	if outcome.Status != runtime.StatusFail {
+		t.Fatalf("status = %q, want StatusFail (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+
+	// Assertions 2 & 3: Meta carries the deterministic failure-class contract
+	// with the unknown_repl_state subtype.
+	if outcome.Meta == nil {
+		t.Fatalf("Meta == nil, want failure_class/failure_subtype")
+	}
+	if got, want := outcome.Meta["failure_class"], "deterministic"; got != want {
+		t.Errorf("Meta[failure_class] = %v, want %q", got, want)
+	}
+	if got, want := outcome.Meta["failure_subtype"], "unknown_repl_state"; got != want {
+		t.Errorf("Meta[failure_subtype] = %v, want %q", got, want)
+	}
+
+	// Assertion 4: composed prompt's first line MUST NOT appear in the pane —
+	// the probe fails BEFORE SendInputBracketed runs, so the real prompt is
+	// never delivered. Pane content is captured into response.md when the
+	// JSONL extractor returns "" for the empty agent_output.jsonl.
+	respPath := filepath.Join(logsRoot, "ac16_int_node", "response.md")
+	if respBytes, err := os.ReadFile(respPath); err == nil {
+		if strings.Contains(string(respBytes), promptFirstLine) {
+			t.Errorf("response.md = %q, MUST NOT contain prompt first line %q (probe must fail BEFORE prompt delivery)", string(respBytes), promptFirstLine)
+		}
+	}
+
+	// Assertion 5: progress.ndjson contains the R8 telemetry event for
+	// unknown_repl_state (AC text says "events.jsonl"; this run's progress
+	// NDJSON file is the canonical event stream — same source AC-7 inspects).
+	events := readProgressEvents(t, logsRoot)
+	var foundTelemetry bool
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "unknown_repl_state" {
+			foundTelemetry = true
+			break
+		}
+	}
+	if !foundTelemetry {
+		t.Errorf("progress.ndjson did not contain {event:tmux_paste_failure, subtype:unknown_repl_state}; got %d events: %+v", len(events), events)
+	}
+
+	// Assertion 6: handler MUST destroy the tmux session it created on the
+	// unknown_repl_state failure path — a leaked pane would leave an orphan
+	// fake-claude blocked in raw-mode read indefinitely.
+	expectedSession := buildSessionName(runID, node.ID)
+	out, _ := exec.Command("tmux", "-u", "-L", testSocket, "list-sessions", "-F", "#{session_name}").CombinedOutput()
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(line) == expectedSession {
+			t.Errorf("tmux session %q exists after unknown_repl_state; expected handler to destroy session on probe-failure path", expectedSession)
+		}
+	}
+}
