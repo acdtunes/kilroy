@@ -475,6 +475,135 @@ func TestTmuxPaste_AC19cInt_TemplateDefaultThroughDispatchPort(t *testing.T) {
 	}
 }
 
+// TestTmuxPaste_AC18bInt_NodeAttrOverrideThroughDispatchPort is the paired-
+// integration counterpart of AC-18 (B-CRIT-9): the pure resolver unit test
+// (TestResolveEffectivePromptMode_AC18_NodeAttrWins) pins rung 2 of the
+// PromptMode ladder, this integration test exercises the same node-attribute-
+// override behavior end-to-end through the driving port `TmuxAgentHandler.Execute`
+// with real tmux and a fake claude binary that echoes its argv and exits.
+//
+// Scenario: given KILROY_ANTHROPIC_PROMPT_MODE unset, a kilroy node with
+// agent_tool="claude" and attribute prompt_mode="tmux_paste", and a claude
+// template explicitly overridden with PromptMode="arg", invoking the handler
+// MUST cause the rung-2 node-attribute override to win — the resulting argv
+// MUST NOT contain --print (which would prove the arg-mode branch was chosen)
+// and MUST NOT carry a trailing prompt positional argument. Outcome.Status
+// MUST be StatusSuccess.
+//
+// Currently SKIPPED: the dispatch path in tmux_handler.go that branches on
+// the effective PromptMode resolved via resolveEffectivePromptMode (and routes
+// argv echo to the pane rather than the StructuredOutput redirect) lands in
+// step 02-19. Until then this test cannot fully observe the dispatch decision
+// because the handler still feeds the prompt through argv / StructuredOutput
+// regardless of the node attribute.
+//
+// Skip removal: when step 02-19 lands, remove the t.Skip call below and the
+// test should pass without further modification.
+func TestTmuxPaste_AC18bInt_NodeAttrOverrideThroughDispatchPort(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	t.Skip("blocked on step 02-19: tmux_paste dispatch path in TmuxAgentHandler.Execute not yet implemented (B-CRIT-9 paired integration)")
+
+	// Ensure env unset (rung 1 of the PromptMode ladder must not win).
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	// Set up a fake claude on PATH that echoes argv (with [claude] marker) and exits.
+	scriptDir := t.TempDir()
+	_ = writeFakeClaudeEchoArgvThenReady(t, scriptDir)
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+origPath)
+
+	// Build a registry whose claude template is overridden to PromptMode="arg"
+	// so the test exercises rung 2: node attribute MUST override the template
+	// default. We rewire BuildArgs to mirror the arg-mode branch so the
+	// override behaves consistently regardless of how Claude()'s captured
+	// pointer is wired internally.
+	reg := templates.DefaultRegistry()
+	argClaude := templates.Claude()
+	argClaude.PromptMode = "arg"
+	argClaude.BuildArgs = func(prompt, workDir, model string) []string {
+		args := []string{
+			"--bare", "--dangerously-skip-permissions", "--print",
+			"--output-format", "stream-json", "--verbose",
+		}
+		if model != "" {
+			args = append(args, "--model", strings.ReplaceAll(model, ".", "-"))
+		}
+		args = append(args, prompt)
+		return args
+	}
+	reg.Register(argClaude)
+
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	// Node carries prompt_mode="tmux_paste" — rung 2 of the ladder MUST win
+	// over the template default "arg", causing the tmux_paste BuildArgs branch
+	// (no --print, no trailing prompt) to be taken instead.
+	node := model.NewNode("ac18b_int_node")
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt_mode"] = "tmux_paste"
+	node.Attrs["prompt"] = "summarize the worktree"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			Options: engine.RunOptions{RunID: "ac18b-int"},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if outcome.Status != runtime.StatusSuccess {
+		t.Fatalf("status = %q, want success (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+
+	// Pane content (or response.md, when dispatch lands and routes argv echo
+	// to the pane) must reflect the argv the handler passed to claude.
+	respPath := filepath.Join(logsRoot, "ac18b_int_node", "response.md")
+	respBytes, err := os.ReadFile(respPath)
+	if err != nil {
+		t.Fatalf("read response.md: %v", err)
+	}
+	resp := string(respBytes)
+
+	// Rung-2 evidence: --print MUST NOT appear — its presence would prove the
+	// arg-mode branch ran, which would mean the template default beat the
+	// node attribute. AC-18b asserts the opposite: node attr wins.
+	if strings.Contains(resp, "--print") {
+		t.Errorf("response = %q, MUST NOT contain --print (node attr tmux_paste must override template arg)", resp)
+	}
+
+	// Rung-2 evidence (continued): the prompt MUST NOT appear as a trailing
+	// positional argv element on the [claude] echo line — that would also
+	// prove the arg-mode branch ran.
+	promptText := "summarize the worktree"
+	for _, line := range strings.Split(resp, "\n") {
+		if strings.HasPrefix(line, "[claude]") && strings.Contains(line, promptText) {
+			t.Errorf("response argv echo line = %q, MUST NOT carry prompt %q as trailing positional", line, promptText)
+		}
+	}
+}
+
 func TestTmuxAgentHandler_FakeAgent_SuccessfulExecution(t *testing.T) {
 	scriptDir := t.TempDir()
 	script := writeFakeAgent(t, scriptDir, "FAKE_AGENT_OUTPUT_OK", 0)
