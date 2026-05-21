@@ -288,6 +288,18 @@ case "$mode" in
     fi
     while true; do sleep 1; done ;;
 
+  ready_then_write_with_extras)
+    # AC-10g extras ignored — status='success' with extra unknown fields.
+    # Lenient JSON unmarshal convention: extras are ignored, success path
+    # preserved.
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b\n' "${promptPrefix}" > /dev/tty
+    if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+      printf '%s' '{"status":"success","extra_metric":42,"another":"ignored"}' > "${KILROY_STAGE_STATUS_PATH}.tmp"
+      mv "${KILROY_STAGE_STATUS_PATH}.tmp" "${KILROY_STAGE_STATUS_PATH}"
+    fi
+    while true; do sleep 1; done ;;
+
   ready_then_write_malformed_persistent)
     # AC-10 status_parse_error persistent — prints PromptPrefix, writes
     # unparseable JSON to KILROY_STAGE_STATUS_PATH, then idles forever. The

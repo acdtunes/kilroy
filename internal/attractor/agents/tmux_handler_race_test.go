@@ -131,6 +131,26 @@ func assertSessionDestroyed(t *testing.T, sessionName string) {
 	}
 }
 
+// TestStatusExtrasIgnored_AC10g exercises step 02-33 AC-10g: a valid
+// success payload with extra unknown fields parses cleanly (lenient JSON).
+// Documents the lenient-parsing choice per B-CRIT-5 question #5; standard
+// JSON-unmarshal convention.
+func TestStatusExtrasIgnored_AC10g(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	outcome, _, sessionName := runRaceLoopHarness(t, raceLoopHarness{
+		mode:    "ready_then_write_with_extras",
+		timeout: 5 * time.Second,
+		runID:   "ac10g-int",
+		nodeID:  "ac10g_node",
+	})
+	if outcome.Status != runtime.StatusSuccess {
+		t.Fatalf("status = %q, want StatusSuccess (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+	assertSessionDestroyed(t, sessionName)
+}
+
 // TestStatusFullFailPayload_AC10f exercises step 02-32 AC-10f: agent-reported
 // fail with full payload (failure_reason + failure_subtype). Payload fields
 // are surfaced in Outcome.FailureReason and Outcome.Meta. NO
