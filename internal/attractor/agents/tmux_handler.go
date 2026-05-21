@@ -49,13 +49,19 @@ const (
 	paneExitPollCadence = 50 * time.Millisecond
 
 	// waitForStatusFile race-loop tuning per ADDENDUM-handler-race-loop.md.
-	// sentinelMaxWait caps the overall deadline when h.Timeout is unset or
-	// pathologically large; sentinelPollInterval cadences the 5-condition
-	// race loop; parseErrorRetryBackoff is the ADR-0002 atomic-write retry
-	// window; idleConsecutivePollLimit is condition 3's idle threshold
+	// sentinelMaxWaitFallback is the safety floor when h.Timeout is unset
+	// (Timeout <= 0). A caller-provided h.Timeout — including the 30-minute
+	// default from NewTmuxAgentHandler — is honored as-is. Real LLM runs
+	// routinely take minutes; clamping every finite h.Timeout to this floor
+	// (the prior behavior) caused production sentinel_missing failures
+	// against real claude on any prompt heavier than a fixture. See
+	// acd-city-8kt for the smoke-test diagnosis.
+	// sentinelPollInterval cadences the 5-condition race loop;
+	// parseErrorRetryBackoff is the ADR-0002 atomic-write retry window;
+	// idleConsecutivePollLimit is condition 3's idle threshold
 	// (~800ms of prompt-prefix-only polls → sentinel_missing).
 	sentinelPollInterval     = 100 * time.Millisecond
-	sentinelMaxWait          = 30 * time.Second
+	sentinelMaxWaitFallback  = 30 * time.Second
 	parseErrorRetryBackoff   = 100 * time.Millisecond
 	idleConsecutivePollLimit = 8
 
@@ -670,10 +676,7 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 	_ = h.Tmux.SendKeys(sessionName, "C-d")
 	// Race loop (waitForStatusFile) — see ADDENDUM-handler-race-loop.md.
 	// 5 mutually exclusive resolutions delegated to a dedicated helper.
-	overallTimeout := h.Timeout
-	if overallTimeout <= 0 || overallTimeout > sentinelMaxWait {
-		overallTimeout = sentinelMaxWait
-	}
+	overallTimeout := resolveOverallTimeout(h.Timeout)
 	// Bead-id is the secondary completion signal per ADDENDUM condition 2.
 	// Pulled from exec.Engine.Options.Labels["bead"] when present; absent
 	// → secondary signal gracefully skipped.
@@ -1125,6 +1128,21 @@ type stageStatusReadOutcome struct {
 	// SourcePath is the absolute path the read came from (primary or
 	// fallback). Useful for telemetry/debugging.
 	SourcePath string
+}
+
+// resolveOverallTimeout returns the wall-clock deadline budget for the
+// waitForStatusFile race loop given a caller-configured h.Timeout. When the
+// caller supplied a positive value it is honored verbatim — including the
+// 30-minute default from NewTmuxAgentHandler. When the value is zero or
+// negative (the caller forgot to set it, or constructed a TmuxAgentHandler
+// directly without going through the factory), fall back to
+// sentinelMaxWaitFallback so the race loop has a finite deadline rather than
+// hanging forever. Pure function: no IO, no globals.
+func resolveOverallTimeout(configured time.Duration) time.Duration {
+	if configured <= 0 {
+		return sentinelMaxWaitFallback
+	}
+	return configured
 }
 
 // tryReadStageStatus attempts to read and parse the stage status sentinel

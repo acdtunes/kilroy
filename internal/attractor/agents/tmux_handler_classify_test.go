@@ -131,3 +131,49 @@ func TestClassifyWaitResult_CtxCancelled(t *testing.T) {
 		}
 	})
 }
+
+// TestResolveOverallTimeout pins the race-loop deadline-budget contract per
+// acd-city-8kt. Prior behavior clamped EVERY finite caller-supplied
+// h.Timeout to a 30-second floor (the constant formerly named sentinelMaxWait),
+// silently killing real-claude runs after 30s with sentinel_missing. The fix
+// honors any positive caller value verbatim — the 30-minute factory default,
+// a test's 5s value, an operator's hour-long override — and only falls back
+// to the safety floor when the caller forgot to set Timeout at all.
+func TestResolveOverallTimeout(t *testing.T) {
+	t.Run("zero falls back to safety floor", func(t *testing.T) {
+		got := resolveOverallTimeout(0)
+		if got != sentinelMaxWaitFallback {
+			t.Errorf("resolveOverallTimeout(0) = %v, want %v", got, sentinelMaxWaitFallback)
+		}
+	})
+
+	t.Run("negative falls back to safety floor", func(t *testing.T) {
+		got := resolveOverallTimeout(-1 * time.Second)
+		if got != sentinelMaxWaitFallback {
+			t.Errorf("resolveOverallTimeout(-1s) = %v, want %v", got, sentinelMaxWaitFallback)
+		}
+	})
+
+	t.Run("five seconds honored verbatim", func(t *testing.T) {
+		got := resolveOverallTimeout(5 * time.Second)
+		if got != 5*time.Second {
+			t.Errorf("resolveOverallTimeout(5s) = %v, want 5s", got)
+		}
+	})
+
+	t.Run("thirty minutes honored verbatim (regression for acd-city-8kt)", func(t *testing.T) {
+		// This is the case that USED to be silently clamped to 30s and
+		// killed real-claude. The fix must honor it.
+		got := resolveOverallTimeout(30 * time.Minute)
+		if got != 30*time.Minute {
+			t.Errorf("resolveOverallTimeout(30min) = %v, want 30min (production default; clamp regression would set this to %v)", got, sentinelMaxWaitFallback)
+		}
+	})
+
+	t.Run("one hour honored verbatim", func(t *testing.T) {
+		got := resolveOverallTimeout(1 * time.Hour)
+		if got != 1*time.Hour {
+			t.Errorf("resolveOverallTimeout(1h) = %v, want 1h", got)
+		}
+	})
+}
