@@ -332,6 +332,135 @@ func TestTmuxPaste_AC14aInt_BuildArgsThroughDispatchPort(t *testing.T) {
 	}
 }
 
+// writeFakeClaudeCapturePaste creates a bash script that simulates the
+// fake-claude `ready_then_capture_paste` mode used by AC-19c: prints the
+// prompt prefix, captures any input including bracketed-paste markers,
+// writes a success status payload to $KILROY_STAGE_STATUS_PATH, then exits 0.
+//
+// The script also handles `claude --version` (R2 UIVersion probe) returning
+// a deterministic string so test setup does not require an external binary.
+func writeFakeClaudeCapturePaste(t *testing.T, dir string) string {
+	t.Helper()
+	script := filepath.Join(dir, "claude")
+	content := `#!/bin/bash
+# Fake claude binary: ready_then_capture_paste mode (AC-19c).
+set -u
+if [[ "${1:-}" == "--version" ]]; then
+  printf '%s\n' "${FAKE_CLAUDE_VERSION_STRING:-claude-code-fake}"
+  exit 0
+fi
+printf '\xe2\x9d\xaf '
+cat
+if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+  printf '%s' '{"status":"success"}' > "${KILROY_STAGE_STATUS_PATH}.tmp"
+  mv "${KILROY_STAGE_STATUS_PATH}.tmp" "${KILROY_STAGE_STATUS_PATH}"
+fi
+exit 0
+`
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+	return script
+}
+
+// TestTmuxPaste_AC19cInt_TemplateDefaultThroughDispatchPort is the paired-
+// integration counterpart of AC-19 (B-CRIT-9): the pure resolver unit test
+// (TestResolveEffectivePromptMode_AC19_TemplateDefault) pins rung 3 of the
+// PromptMode ladder, this integration test exercises the same template-default
+// behavior end-to-end through the driving port `TmuxAgentHandler.Execute`
+// with real tmux and a fake claude binary that captures pasted input.
+//
+// Scenario: given KILROY_ANTHROPIC_PROMPT_MODE unset, a kilroy node with
+// agent_tool="claude" and no prompt_mode attribute, and the claude template's
+// default PromptMode="tmux_paste", invoking the handler MUST cause the prompt
+// to be delivered via bracketed paste — the pane content captured post-Execute
+// MUST contain the \x1b[200~ bracketed-paste-start marker. Outcome.Status MUST
+// be StatusSuccess.
+//
+// Currently SKIPPED: the dispatch path in tmux_handler.go that branches on
+// the effective PromptMode and calls tmux.SendInputBracketed (delivering the
+// prompt as a paste-buffer with bracketed-paste delimiters around it instead
+// of as an argv element) lands in step 02-19. Until then this test cannot
+// observe the \x1b[200~ marker in the pane because the handler still routes
+// the prompt through argv / StructuredOutput redirect.
+//
+// Skip removal: when step 02-19 lands, remove the t.Skip call below and the
+// test should pass without further modification.
+func TestTmuxPaste_AC19cInt_TemplateDefaultThroughDispatchPort(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	t.Skip("blocked on step 02-19: tmux_paste dispatch path in TmuxAgentHandler.Execute not yet implemented (B-CRIT-9 paired integration)")
+
+	// Ensure env unset (rung 1 of the PromptMode ladder must not win).
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	// Set up a fake claude on PATH so the registry-default Claude() template
+	// (Binary: "claude", PromptMode: "tmux_paste") resolves to our script.
+	scriptDir := t.TempDir()
+	_ = writeFakeClaudeCapturePaste(t, scriptDir)
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+origPath)
+
+	// Use the registry's default Claude template (PromptMode="tmux_paste").
+	reg := templates.DefaultRegistry()
+
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	// Node has NO prompt_mode attribute — rung 2 must not win either, so the
+	// effective mode is forced down to rung 3 (template default = tmux_paste).
+	node := model.NewNode("ac19c_int_node")
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt"] = "summarize the worktree"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			Options: engine.RunOptions{RunID: "ac19c-int"},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if outcome.Status != runtime.StatusSuccess {
+		t.Fatalf("status = %q, want success (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+
+	// Pane content captured post-Execute must contain the bracketed-paste-start
+	// marker, proving the handler delivered the prompt via tmux paste-buffer
+	// with bracketed-paste semantics (rather than as an argv element).
+	respPath := filepath.Join(logsRoot, "ac19c_int_node", "response.md")
+	respBytes, err := os.ReadFile(respPath)
+	if err != nil {
+		t.Fatalf("read response.md: %v", err)
+	}
+	resp := string(respBytes)
+
+	const bracketedPasteStart = "\x1b[200~"
+	if !strings.Contains(resp, bracketedPasteStart) {
+		t.Errorf("response = %q, want to contain bracketed-paste-start marker %q (Template default tmux_paste honored)", resp, bracketedPasteStart)
+	}
+}
+
 func TestTmuxAgentHandler_FakeAgent_SuccessfulExecution(t *testing.T) {
 	scriptDir := t.TempDir()
 	script := writeFakeAgent(t, scriptDir, "FAKE_AGENT_OUTPUT_OK", 0)
