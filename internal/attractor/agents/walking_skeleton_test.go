@@ -500,6 +500,19 @@ func TestWalkingSkeleton_AC5c_StalePreExistingSession(t *testing.T) {
 			staleSessionName, string(stalePreCheck))
 	}
 
+	// Snapshot the FULL set of tmux sessions BEFORE Execute. The post-
+	// condition (further down) compares the set-difference exactly to
+	// {freshSessionName}. This falsifies BOTH a "kill all sessions" mutation
+	// AND a "kill all kilroy-* sessions" mutation: in either case the stale
+	// session would disappear from the post snapshot, the set-difference
+	// would no longer match {freshSessionName} alone, and the assertion
+	// fails. (Phase 4 strengthening per reviewer bead acd-city-iko.)
+	sessionsBefore := snapshotTmuxSessions(t, testSocket)
+	if _, ok := sessionsBefore[staleSessionName]; !ok {
+		t.Fatalf("test bug: stale session %q missing from pre-snapshot %v",
+			staleSessionName, sessionsBefore)
+	}
+
 	handler := &TmuxAgentHandler{
 		Tmux:      mgr,
 		Templates: reg,
@@ -565,14 +578,39 @@ func TestWalkingSkeleton_AC5c_StalePreExistingSession(t *testing.T) {
 	// Witness #5: handler's own session is gone (normal cleanup works).
 	assertSessionDestroyed(t, freshSessionName)
 
-	// Witness #3 (THE central falsifiable witness): the stale session is
-	// STILL on the socket. If the handler garbage-collected it, this
-	// assertion fails and we have a production bug to surface.
-	stalePostCheck, _ := exec.Command("tmux", "-u", "-L", testSocket,
-		"list-sessions", "-F", "#{session_name}").CombinedOutput()
-	if !strings.Contains(string(stalePostCheck), staleSessionName) {
-		t.Errorf("stale session %q was destroyed by handler — handler must not GC sessions outside its run scope; sessions on socket = %q",
-			staleSessionName, strings.TrimSpace(string(stalePostCheck)))
+	// Witness #3 (THE central falsifiable witness, Phase 4 strengthened):
+	// snapshot the FULL set of tmux sessions AFTER Execute and assert the
+	// set-difference (post \ pre) is EXACTLY {freshSessionName}. The
+	// handler created exactly one new session (its own, which it then
+	// destroyed → so on the post snapshot it must be absent), and it
+	// destroyed zero sessions outside its scope. Equivalently, the symmetric
+	// difference (post △ pre) must equal exactly {freshSessionName} when
+	// the fresh session was already cleaned up by the handler.
+	//
+	// Why the symmetric-difference form? The pre-snapshot contains
+	// {staleSessionName}. The post-snapshot, after the handler successfully
+	// creates+destroys freshSessionName, must again contain
+	// {staleSessionName} (and nothing else: no stray sessions). So:
+	//   post △ pre   = ∅         (when freshSessionName is fully cleaned up)
+	//   pre  \ post  = ∅         (stale survives)
+	//   post \ pre   = ∅         (no leaked sessions)
+	// A "kill all kilroy-* sessions" mutation would make `pre \ post`
+	// contain staleSessionName → caught.
+	// A "kill all sessions" mutation would make `pre \ post` contain
+	// staleSessionName → caught.
+	// A handler that leaked its own fresh session would make `post \ pre`
+	// contain freshSessionName → caught by assertSessionDestroyed above
+	// and also by the post-snapshot here.
+	sessionsAfter := snapshotTmuxSessions(t, testSocket)
+	preMinusPost := setDifference(sessionsBefore, sessionsAfter)
+	postMinusPre := setDifference(sessionsAfter, sessionsBefore)
+	if len(preMinusPost) != 0 {
+		t.Errorf("sessions destroyed outside handler's scope: pre \\ post = %v; handler must not GC sessions outside its run; pre=%v post=%v",
+			preMinusPost, sessionsBefore, sessionsAfter)
+	}
+	if len(postMinusPre) != 0 {
+		t.Errorf("unexpected leaked sessions: post \\ pre = %v; handler must clean up its own session and create no others; pre=%v post=%v",
+			postMinusPre, sessionsBefore, sessionsAfter)
 	}
 
 	// Cleanup: kill the stale session we seeded so the next test starts
@@ -798,4 +836,54 @@ func TestWalkingSkeleton_AC5d_SlingTwiceSameNode(t *testing.T) {
 		t.Errorf("tmux sessions remain on socket %q after sequential Executes: %s",
 			testSocket, remaining)
 	}
+}
+
+// snapshotTmuxSessions returns the set of tmux session names currently
+// present on the named socket as a set (map[name]struct{}). Empty set when
+// no sessions / no server / connection error — those states are equivalent
+// for the set-difference checks at the test callsites.
+//
+// Used by AC-5c set-difference assertion (Phase 4 test-strengthening per
+// reviewer bead acd-city-iko): capturing snapshots before and after Execute
+// lets the test prove (a) zero sessions outside the handler's scope were
+// destroyed and (b) zero unexpected sessions were created.
+func snapshotTmuxSessions(t *testing.T, socket string) map[string]struct{} {
+	t.Helper()
+	out, _ := exec.Command("tmux", "-u", "-L", socket,
+		"list-sessions", "-F", "#{session_name}").CombinedOutput()
+	set := make(map[string]struct{})
+	for _, line := range strings.Split(string(out), "\n") {
+		name := strings.TrimSpace(line)
+		if name == "" {
+			continue
+		}
+		// tmux prints "no server running" / "error connecting" to stderr
+		// on the empty-server case; CombinedOutput merges streams so we
+		// also defensively skip those tokens here.
+		if strings.Contains(name, "no server running") ||
+			strings.Contains(name, "error connecting") {
+			continue
+		}
+		set[name] = struct{}{}
+	}
+	return set
+}
+
+// setDifference returns a \ b as a sorted slice (sorted for deterministic
+// test output). Used by AC-5c set-difference assertion.
+func setDifference(a, b map[string]struct{}) []string {
+	var diff []string
+	for name := range a {
+		if _, ok := b[name]; !ok {
+			diff = append(diff, name)
+		}
+	}
+	// Tiny inline sort for deterministic test failure output. Avoids
+	// pulling sort into the test file just for this one callsite.
+	for i := 1; i < len(diff); i++ {
+		for j := i; j > 0 && diff[j-1] > diff[j]; j-- {
+			diff[j-1], diff[j] = diff[j], diff[j-1]
+		}
+	}
+	return diff
 }
