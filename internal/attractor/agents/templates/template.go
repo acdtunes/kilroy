@@ -21,6 +21,7 @@ type Template struct {
 	StartupDialogs  []StartupDialog // dialogs to dismiss at startup
 	StartupTimeout  time.Duration   // max time to wait for initial readiness
 	LogLocator      LogLocator      // fallback: finds the CLI tool's conversation log after execution
+	PromptMode      string          // how the prompt is delivered: "" or "arg" (CLI arg), "tmux_paste" (pasted into interactive TUI)
 }
 
 // LogLocator finds and parses the conversation log written by a CLI tool.
