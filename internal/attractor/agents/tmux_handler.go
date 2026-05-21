@@ -158,18 +158,8 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 
 	// === Legacy arg-mode path ===
 
-	// Build prompt from node attributes.
-	prompt := strings.TrimSpace(node.Prompt())
-	if prompt == "" {
-		prompt = node.Label()
-	}
-	if wtPreamble := strings.TrimSpace(engine.BuildWorktreeContextPreamble(exec.WorktreeDir)); wtPreamble != "" {
-		if strings.TrimSpace(prompt) == "" {
-			prompt = wtPreamble
-		} else {
-			prompt = wtPreamble + "\n\n" + strings.TrimSpace(prompt)
-		}
-	}
+	// Build prompt from node attributes (worktree preamble + prompt or label).
+	prompt := buildAgentPrompt(node, exec.WorktreeDir)
 
 	// Session name: kilroy-{runID}-{nodeID} (unique per node execution).
 	runID := ""
@@ -625,17 +615,7 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 	}
 	// Send the prompt via bracketed paste (ADR-0005 R5) and wait for the
 	// agent to write the status sentinel.
-	prompt := strings.TrimSpace(node.Prompt())
-	if prompt == "" {
-		prompt = node.Label()
-	}
-	if wtPreamble := strings.TrimSpace(engine.BuildWorktreeContextPreamble(workDir)); wtPreamble != "" {
-		if strings.TrimSpace(prompt) == "" {
-			prompt = wtPreamble
-		} else {
-			prompt = wtPreamble + "\n\n" + strings.TrimSpace(prompt)
-		}
-	}
+	prompt := buildAgentPrompt(node, workDir)
 	stageDir := ""
 	if exec != nil && exec.LogsRoot != "" {
 		stageDir = filepath.Join(exec.LogsRoot, node.ID)
@@ -1293,6 +1273,31 @@ func buildTmuxAgentEnv(tmpl *templates.Template, exec *engine.Execution, nodeID 
 		}
 	}
 	return env
+}
+
+// buildAgentPrompt assembles the prompt delivered to an agent node, prepending
+// the worktree-context preamble (when non-empty) to the node's Prompt() (or
+// Label() if Prompt is empty). Shared by the legacy arg-mode path and the
+// tmux_paste arm so both code paths produce byte-identical prompts.
+//
+// Behavior preserved from the inline duplications:
+//   - empty Prompt() falls back to Label()
+//   - empty trimmed prompt + non-empty preamble → use preamble alone
+//   - both non-empty → "preamble\n\ntrimmed-prompt"
+//   - empty preamble → return original prompt unchanged (no trim)
+func buildAgentPrompt(node *model.Node, workDir string) string {
+	prompt := strings.TrimSpace(node.Prompt())
+	if prompt == "" {
+		prompt = node.Label()
+	}
+	wtPreamble := strings.TrimSpace(engine.BuildWorktreeContextPreamble(workDir))
+	if wtPreamble == "" {
+		return prompt
+	}
+	if strings.TrimSpace(prompt) == "" {
+		return wtPreamble
+	}
+	return wtPreamble + "\n\n" + strings.TrimSpace(prompt)
 }
 
 // buildSessionName creates a unique tmux session name for a node execution.
