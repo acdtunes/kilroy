@@ -1486,6 +1486,17 @@ func firstLine(s string) string {
 	return s
 }
 
+// normalizeLine canonicalizes a captured pane line for substring matching:
+// trims surrounding whitespace and replaces non-breaking spaces (U+00A0)
+// with regular spaces. Required because some TUI prompt prefixes (e.g.
+// claude's "❯ ") render with a trailing NBSP under certain terminfo
+// entries, which strings.Contains would otherwise miss. Both the prompt-
+// prefix and busy-indicator scanners route through this helper so the
+// NBSP normalization stays consistent across the race-loop idle detector.
+func normalizeLine(line string) string {
+	return strings.ReplaceAll(strings.TrimSpace(line), " ", " ")
+}
+
 // hasPromptPrefixLines mirrors tmux/output.go::hasPromptPrefix for use in
 // the handler's race loop idle detector. Inlined to avoid exporting the
 // internal helper from the tmux package; logic is identical (NBSP normalize
@@ -1495,8 +1506,7 @@ func hasPromptPrefixLines(lines []string, prefix string) bool {
 		return false
 	}
 	for _, line := range lines {
-		normalized := strings.ReplaceAll(strings.TrimSpace(line), " ", " ")
-		if strings.HasPrefix(normalized, prefix) {
+		if strings.HasPrefix(normalizeLine(line), prefix) {
 			return true
 		}
 	}
@@ -1510,7 +1520,7 @@ func hasBusyIndicatorLines(lines []string, indicators []string) bool {
 		return false
 	}
 	for _, line := range lines {
-		normalized := strings.ReplaceAll(line, " ", " ")
+		normalized := normalizeLine(line)
 		for _, ind := range indicators {
 			if ind != "" && strings.Contains(normalized, ind) {
 				return true
