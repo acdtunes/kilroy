@@ -1689,3 +1689,208 @@ func TestCreateSessionFailed_AC6_TransientInfra(t *testing.T) {
 		}
 	}
 }
+
+// writeFakeClaudeOscillating installs the testdata/fake-claude.sh fixture under
+// the name "claude" in dir, returning the script path. The fixture's
+// "oscillating_no_prompt_prefix" mode (selected via ACD_SLING_FAKE_CLAUDE_MODE)
+// emits a fresh counter line every ~100 ms that NEVER contains the claude
+// PromptPrefix '❯'. The faster-than-poll oscillation defeats BOTH the primary
+// PromptPrefix-detect signal AND the secondary "pane content stable for N
+// polls" signal in WaitForReady, forcing a genuine ready_timeout (B-CRIT-7).
+func writeFakeClaudeOscillating(t *testing.T, dir string) string {
+	t.Helper()
+	src := filepath.Join("tmux", "testdata", "fake-claude.sh")
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read fake-claude.sh fixture: %v", err)
+	}
+	script := filepath.Join(dir, "claude")
+	if err := os.WriteFile(script, data, 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+	return script
+}
+
+// TestReadyTimeout_AC7_TransientInfra exercises the second tmux_paste failure-
+// class row of ADR-0004: when the claude TUI launches but never reaches a
+// ready state — neither emitting the PromptPrefix '❯' nor settling to stable
+// pane content — WaitForReady MUST exhaust both signals, the handler MUST
+// translate the exhaustion into a transient-infra outcome with the
+// `ready_timeout` subtype, emit the matching R8 telemetry event, and tear
+// down the tmux session it created (no leaks).
+//
+// Scenario (AC-7): given a real tmux server, a fake claude on PATH running
+// the `oscillating_no_prompt_prefix` mode (prints a fresh counter line each
+// ~100 ms; neither poll-snapshot contains '❯'), the registry's default
+// claude template (PromptPrefix='❯', PromptMode='tmux_paste',
+// StartupTimeout=2s), and the handler's secondary "pane stable for 3
+// consecutive 200ms polls" R2 signal, invoking TmuxAgentHandler.Execute MUST
+// produce — within roughly 3 seconds — an Outcome carrying the transient-
+// infra failure-class contract:
+//
+//  1. Outcome.Status == StatusFail
+//  2. Meta["failure_class"] == "transient_infra"
+//  3. Meta["failure_subtype"] == "ready_timeout"
+//  4. FailureReason mentions readiness or prompt prefix
+//     (e.g. "ready", "prompt prefix", or "❯")
+//  5. progress.ndjson contains {"event":"tmux_paste_failure",
+//     "subtype":"ready_timeout", ...} (ADR-0005 R8 telemetry)
+//  6. No tmux session with this run's name exists on the test socket
+//     (handler MUST DestroySession on the timeout path — no pane leaks)
+//
+// WaitForReady is unproven production code (B-CRIT-4); this is the negative-
+// smoke equivalent at integration level. The fixture's faster-than-poll
+// oscillation guarantees that the secondary "pane stable" signal cannot
+// latch — without it the secondary signal would succeed against a quiescent
+// shell and AC-7 would never genuinely exercise ready_timeout (B-CRIT-7
+// resolution).
+func TestReadyTimeout_AC7_TransientInfra(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+
+	// Rung 1 of the PromptMode ladder must not win: ensure the per-provider env
+	// var is unset so the template default (rung 3 = "tmux_paste") decides.
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	// Install the oscillating fake claude. PATH-prepend is NOT sufficient on
+	// hosts where the real `claude` binary is already installed (e.g. macOS
+	// ~/.local/bin/claude) — the tmux pane spawns a login shell which re-
+	// evaluates PATH via the user's shell rc and discards tmux's session env
+	// override, letting the real claude win. Instead, point the template's
+	// Binary at the ABSOLUTE PATH of the fake so the handler's BuildCommand
+	// emits `/abs/path/to/fake-claude.sh ...` and the shell has no PATH
+	// resolution to do. The ACD_SLING_FAKE_CLAUDE_MODE env var still selects
+	// the mode and is propagated via tmux's session environment (verified by
+	// existing AC tests that use the same pattern with codex/gemini).
+	scriptDir := t.TempDir()
+	fakeScriptPath := writeFakeClaudeOscillating(t, scriptDir)
+	t.Setenv("ACD_SLING_FAKE_CLAUDE_MODE", "oscillating_no_prompt_prefix")
+
+	// Use the registry's default Claude template (PromptPrefix='❯',
+	// PromptMode='tmux_paste') but (a) point Binary at the absolute fake
+	// script path and (b) tighten StartupTimeout for fast test execution.
+	// AC-7 budgets ~3 s end-to-end: 2 s primary timeout + ~0.6 s for the
+	// secondary "pane stable for 3 polls × 200 ms" fallback + small overhead
+	// for tmux startup and DestroySession.
+	//
+	// Registry.Get returns a copy of the stored Template (map[string]Template
+	// + &t), so mutating the returned pointer is a no-op. Re-register an
+	// override with the tightened timeout and absolute binary path.
+	reg := templates.DefaultRegistry()
+	claudeTmpl := reg.Get("claude")
+	if claudeTmpl == nil {
+		t.Fatalf("registry missing claude template")
+	}
+	claudeTmpl.Binary = fakeScriptPath
+	claudeTmpl.StartupTimeout = 2 * time.Second
+	reg.Register(*claudeTmpl)
+
+	// Kill any pre-existing tmux server on this socket so the new server
+	// inherits THIS test's PATH (with the fake claude first). The tmux server,
+	// once running, freezes its global environment at start time and replays
+	// it to every new-session created on its socket. If an earlier test left
+	// a server alive with a different PATH, our fake claude would be missed
+	// and the real claude binary on the host would run instead — masking the
+	// oscillating contract entirely. Cleanup `defer` symmetric with other
+	// tests in this file.
+	_ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	node := model.NewNode("ac7_int_node")
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt"] = "this prompt will never be paste — startup never readies"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	const runID = "ac7-int"
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			LogsRoot: logsRoot,
+			Options:  engine.RunOptions{RunID: runID},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	// Sanity: the handler must hard-fail well within the test's 30 s envelope.
+	// AC-7 budgets ~3 s (2 s primary + 0.6 s secondary + overhead). We allow
+	// up to 10 s to absorb CI jitter without masking a real wedge.
+	if elapsed > 10*time.Second {
+		t.Errorf("Execute took %v, want < 10s (AC-7 budgets ~3s)", elapsed)
+	}
+
+	// Assertion 1: Status is fail.
+	if outcome.Status != runtime.StatusFail {
+		t.Fatalf("status = %q, want StatusFail (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+
+	// Assertions 2 & 3: Meta carries the transient-infra failure-class contract
+	// with the ready_timeout subtype.
+	if outcome.Meta == nil {
+		t.Fatalf("Meta == nil, want failure_class/failure_subtype")
+	}
+	if got, want := outcome.Meta["failure_class"], "transient_infra"; got != want {
+		t.Errorf("Meta[failure_class] = %v, want %q", got, want)
+	}
+	if got, want := outcome.Meta["failure_subtype"], "ready_timeout"; got != want {
+		t.Errorf("Meta[failure_subtype] = %v, want %q", got, want)
+	}
+
+	// Assertion 4: FailureReason mentions readiness or prompt prefix so an
+	// operator triaging the outcome can chase the root cause.
+	hasMarker := strings.Contains(outcome.FailureReason, "ready") ||
+		strings.Contains(outcome.FailureReason, "prompt prefix") ||
+		strings.Contains(outcome.FailureReason, "❯") ||
+		strings.Contains(outcome.FailureReason, "timeout")
+	if !hasMarker {
+		t.Errorf("FailureReason = %q, want to mention readiness/prompt-prefix/timeout", outcome.FailureReason)
+	}
+
+	// Assertion 5: progress.ndjson contains the R8 telemetry event.
+	events := readProgressEvents(t, logsRoot)
+	var foundTelemetry bool
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "ready_timeout" {
+			foundTelemetry = true
+			break
+		}
+	}
+	if !foundTelemetry {
+		t.Errorf("progress.ndjson did not contain {event:tmux_paste_failure, subtype:ready_timeout}; got %d events: %+v", len(events), events)
+	}
+
+	// Assertion 6: handler MUST destroy the tmux session it created. List
+	// sessions on the test socket and assert the expected session name is
+	// absent — a leaked pane would leave an orphan agent process oscillating
+	// indefinitely.
+	expectedSession := buildSessionName(runID, node.ID)
+	out, _ := exec.Command("tmux", "-u", "-L", testSocket, "list-sessions", "-F", "#{session_name}").CombinedOutput()
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(line) == expectedSession {
+			t.Errorf("tmux session %q exists after ready_timeout; expected handler to destroy session on timeout path", expectedSession)
+		}
+	}
+}

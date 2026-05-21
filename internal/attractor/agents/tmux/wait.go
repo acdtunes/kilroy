@@ -46,6 +46,73 @@ func (m *Manager) WaitForReady(ctx context.Context, session, promptPrefix string
 	return fmt.Errorf("timeout waiting for prompt prefix %q", promptPrefix)
 }
 
+// WaitForPaneStable is the R2 secondary readiness signal from ADR-0005: when
+// the primary PromptPrefix probe times out, callers can fall back to
+// "pane content has not changed for `threshold` consecutive polls" as evidence
+// that the agent has at least settled. Polls every `pollInterval` and returns
+// nil when the last `threshold` snapshots match. Returns an error if the
+// session dies, the context is cancelled, or the threshold cannot be reached
+// before `pollInterval * (threshold * 2)` elapses (a hard upper bound that
+// keeps the secondary signal bounded — it is a fallback, not a second
+// startup window).
+func (m *Manager) WaitForPaneStable(ctx context.Context, session string, threshold int, pollInterval time.Duration) error {
+	if threshold <= 0 {
+		threshold = 3
+	}
+	if pollInterval <= 0 {
+		pollInterval = 200 * time.Millisecond
+	}
+	// Hard cap: at most (threshold * 2) polls before we give up. Keeps the
+	// secondary fallback bounded so callers can budget a deterministic
+	// wall-clock for "primary + secondary" before hard-failing.
+	maxPolls := threshold * 2
+	var prev string
+	stableCount := 0
+	for i := 0; i < maxPolls; i++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if m.CheckHealth(session) != Healthy {
+			return fmt.Errorf("session died while waiting for pane stable")
+		}
+		lines, _ := m.CaptureLines(session, 10)
+		cur := joinLines(lines)
+		if i > 0 && cur == prev {
+			stableCount++
+			if stableCount >= threshold {
+				return nil
+			}
+		} else {
+			stableCount = 0
+		}
+		prev = cur
+		time.Sleep(pollInterval)
+	}
+	return fmt.Errorf("timeout waiting for pane stable (threshold=%d polls)", threshold)
+}
+
+// joinLines collapses captured pane lines to a single comparable snapshot.
+// Trailing whitespace per line is preserved (cursor effects matter); only the
+// newline separator is normalised.
+func joinLines(lines []string) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	// Bytes-efficient join using a single allocation.
+	total := 0
+	for _, l := range lines {
+		total += len(l) + 1
+	}
+	buf := make([]byte, 0, total)
+	for i, l := range lines {
+		if i > 0 {
+			buf = append(buf, '\n')
+		}
+		buf = append(buf, l...)
+	}
+	return string(buf)
+}
+
 // WaitForIdle polls until the agent shows the prompt prefix for consecutive
 // polls with no busy indicators. This is the primary completion detection
 // mechanism for interactive agent sessions.

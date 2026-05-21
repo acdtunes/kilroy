@@ -60,6 +60,37 @@ case "$mode" in
     # after WaitForIdle returns nil. Sleep in a tight loop so signals propagate.
     while true; do sleep 1; done ;;
 
+  oscillating_no_prompt_prefix)
+    # AC-7 ready_timeout — defeat BOTH WaitForReady signals.
+    #
+    # The claude tmux_paste branch's WaitForReady waits up to StartupTimeout for:
+    #   1. PRIMARY:   the PromptPrefix '❯' to appear in the pane.
+    #   2. SECONDARY: pane content unchanged for N consecutive polls
+    #                 (the R2 "pane stable" fallback per ADR-0005).
+    # ONLY when BOTH exhaust does the handler hard-fail with `ready_timeout`
+    # (ADR-0004 row: ready_timeout → transient_infra).
+    #
+    # This fake defeats both signals by emitting an oscillating counter — a
+    # fresh, monotonically increasing line each iteration — that NEVER contains
+    # '❯'. The cycle period (~100 ms) is shorter than the handler's poll
+    # interval (200 ms) so every poll observes a different pane snapshot,
+    # preventing the secondary "pane stable" signal from latching. Without this
+    # explicit oscillation a quiescent shell would let the secondary signal
+    # succeed and AC-7 would never genuinely exercise ready_timeout (B-CRIT-7).
+    #
+    # The loop runs unbounded; the handler destroys the session after
+    # WaitForReady returns its timeout error.
+    i=0
+    while true; do
+      if (( i % 2 == 0 )); then
+        printf 'ODD_POLL_X line %d (no prompt prefix here)\n' "$i" > /dev/tty
+      else
+        printf 'EVEN_POLL_Y line %d (no prompt prefix here)\n' "$i" > /dev/tty
+      fi
+      i=$((i + 1))
+      sleep 0.1
+    done ;;
+
   *)
     printf 'fake-claude: unknown mode=%s\n' "$mode" >&2
     exit 99 ;;

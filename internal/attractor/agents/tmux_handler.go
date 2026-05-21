@@ -136,21 +136,72 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 				},
 			}, nil
 		}
-		// CreateSession succeeded — the rest of the tmux_paste pipeline
-		// (WaitForReady, SendInputBracketed, waitForStatusFile, cleanup)
-		// lands in steps 02-21+. Until those wire in, destroy the session
-		// we just created (no cleanup leak) and return a hard fail so we
-		// never silently succeed via an incomplete branch. The
-		// `tmux_paste_post_create_session_not_implemented` subtype is an
-		// internal marker not in the ADR-0004 table; it disappears as
-		// later steps land.
+		// CreateSession succeeded — run the R2 readiness probe (ADR-0005).
+		// PRIMARY signal: PromptPrefix appears within StartupTimeout.
+		// SECONDARY signal (fallback): pane content stable for
+		// secondaryStableThreshold consecutive polls of secondaryPollInterval.
+		// ONLY when BOTH exhaust do we hard-fail with `ready_timeout`
+		// (ADR-0004 row: ready_timeout → transient_infra). On timeout the
+		// handler MUST DestroySession so an oscillating agent process does
+		// not leak into the test/host environment.
+		const (
+			secondaryStableThreshold = 3
+			secondaryPollInterval    = 200 * time.Millisecond
+		)
+		startupTimeout := tmpl.StartupTimeout
+		if startupTimeout <= 0 {
+			startupTimeout = 15 * time.Second
+		}
+		primaryErr := h.Tmux.WaitForReady(ctx, sessionName, tmpl.PromptPrefix, startupTimeout)
+		if primaryErr != nil {
+			// PRIMARY signal exhausted — try R2 secondary fallback.
+			secondaryErr := h.Tmux.WaitForPaneStable(ctx, sessionName, secondaryStableThreshold, secondaryPollInterval)
+			if secondaryErr != nil {
+				// Both signals exhausted → hard-fail with ready_timeout
+				// (ADR-0004 transient_infra row). Tear down the session
+				// before returning so the agent process does not leak.
+				failureReason := fmt.Sprintf("tmux_paste readiness timeout for tool %q: primary=%v; secondary=%v", toolName, primaryErr, secondaryErr)
+				if exec != nil && exec.Engine != nil {
+					exec.Engine.AppendProgress(map[string]any{
+						"event":           "tmux_paste_failure",
+						"subtype":         "ready_timeout",
+						"node_id":         node.ID,
+						"tool":            toolName,
+						"session":         sessionName,
+						"primary_error":   primaryErr.Error(),
+						"secondary_error": secondaryErr.Error(),
+					})
+				}
+				_ = h.Tmux.DestroySession(sessionName)
+				return runtime.Outcome{
+					Status:        runtime.StatusFail,
+					FailureReason: failureReason,
+					Meta: map[string]any{
+						"failure_class":   "transient_infra",
+						"failure_subtype": "ready_timeout",
+					},
+					ContextUpdates: map[string]any{
+						"failure_class": "transient_infra",
+						"last_stage":    node.ID,
+					},
+				}, nil
+			}
+		}
+		// Readiness probe succeeded (primary OR secondary). The rest of the
+		// tmux_paste pipeline (SendInputBracketed, waitForStatusFile,
+		// cleanup) lands in steps 02-22+. Until those wire in, destroy the
+		// session we just created (no cleanup leak) and return a hard fail
+		// so we never silently succeed via an incomplete branch. The
+		// `tmux_paste_post_ready_not_implemented` subtype is an internal
+		// marker not in the ADR-0004 table; it disappears as later steps
+		// land.
 		_ = h.Tmux.DestroySession(sessionName)
 		return runtime.Outcome{
 			Status:        runtime.StatusFail,
-			FailureReason: fmt.Sprintf("tmux_paste branch post-CreateSession not yet implemented for tool %q (step 02-20 stub)", toolName),
+			FailureReason: fmt.Sprintf("tmux_paste branch post-WaitForReady not yet implemented for tool %q (step 02-21 stub)", toolName),
 			Meta: map[string]any{
 				"failure_class":   "deterministic",
-				"failure_subtype": "tmux_paste_post_create_session_not_implemented",
+				"failure_subtype": "tmux_paste_post_ready_not_implemented",
 			},
 			ContextUpdates: map[string]any{
 				"failure_class": "deterministic",
