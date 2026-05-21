@@ -24,6 +24,42 @@ import (
 // --tmux-socket nor KILROY_TMUX_SOCKET is set.
 const DefaultKilroySocket = "kilroy"
 
+// tmux_paste handler timing constants — single source of truth for the race
+// loop, readiness probe, and pane-exit grace window. Pulled out of inline
+// `const(...)` blocks in Execute so the whole timing budget is auditable at a
+// glance and so future tuning lands in one place. Behavior preserved
+// byte-identical: identical values, identical call sites.
+const (
+	// Default readiness timeout when tmpl.StartupTimeout is unset/zero.
+	// ADR-0005 R2 — primary signal (PromptPrefix appears) deadline.
+	defaultStartupTimeout = 15 * time.Second
+
+	// R2 secondary fallback: pane content stable for N consecutive polls of
+	// this interval. Only reached when the primary PromptPrefix signal
+	// exhausts startupTimeout. ADR-0005 R2.
+	secondaryStableThreshold = 3
+	secondaryPollInterval    = 200 * time.Millisecond
+
+	// Pane-exit grace window observed immediately after readiness probe
+	// succeeds — a TUI that prints PromptPrefix then crashes within ~1.5s
+	// (broken auth, bad flag, missing config) classifies as ADR-0004
+	// deterministic/pane_exit_nonzero rather than slipping silently into
+	// the send-paste path.
+	paneExitGraceWindow = 1500 * time.Millisecond
+	paneExitPollCadence = 50 * time.Millisecond
+
+	// waitForStatusFile race-loop tuning per ADDENDUM-handler-race-loop.md.
+	// sentinelMaxWait caps the overall deadline when h.Timeout is unset or
+	// pathologically large; sentinelPollInterval cadences the 5-condition
+	// race loop; parseErrorRetryBackoff is the ADR-0002 atomic-write retry
+	// window; idleConsecutivePollLimit is condition 3's idle threshold
+	// (~800ms of prompt-prefix-only polls → sentinel_missing).
+	sentinelPollInterval     = 100 * time.Millisecond
+	sentinelMaxWait          = 30 * time.Second
+	parseErrorRetryBackoff   = 100 * time.Millisecond
+	idleConsecutivePollLimit = 8
+)
+
 // ResolveKilroySocket returns the effective tmux socket name.
 // Precedence: explicit > KILROY_TMUX_SOCKET env var > DefaultKilroySocket.
 // Pass "" for explicit to defer entirely to env/default.
@@ -161,13 +197,9 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 		// (ADR-0004 row: ready_timeout → transient_infra). On timeout the
 		// handler MUST DestroySession so an oscillating agent process does
 		// not leak into the test/host environment.
-		const (
-			secondaryStableThreshold = 3
-			secondaryPollInterval    = 200 * time.Millisecond
-		)
 		startupTimeout := tmpl.StartupTimeout
 		if startupTimeout <= 0 {
-			startupTimeout = 15 * time.Second
+			startupTimeout = defaultStartupTimeout
 		}
 		primaryErr := h.Tmux.WaitForReady(ctx, sessionName, tmpl.PromptPrefix, startupTimeout)
 		if primaryErr != nil {
@@ -227,10 +259,6 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 		// prints its prompt prefix (satisfying WaitForReady) then crashes
 		// within ~1s due to broken auth / bad flag / missing config. ADR-0004
 		// classifies this as deterministic / pane_exit_nonzero.
-		const (
-			paneExitGraceWindow = 1500 * time.Millisecond
-			paneExitPollCadence = 50 * time.Millisecond
-		)
 		paneExitDeadline := time.Now().Add(paneExitGraceWindow)
 		paneDead := false
 		for time.Now().Before(paneExitDeadline) {
@@ -436,12 +464,8 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 		//   5. overall deadline exceeded        → transient_infra / overall_timeout
 		// Plus: parse errors retry once after 100ms (ADR-0002 atomic-write
 		// retry policy); after retry still failing → status_parse_error.
-		const (
-			sentinelPollInterval     = 100 * time.Millisecond
-			sentinelMaxWait          = 30 * time.Second
-			parseErrorRetryBackoff   = 100 * time.Millisecond
-			idleConsecutivePollLimit = 8 // ~800ms of prompt-prefix-only polls => idle
-		)
+		// Tuning constants live at package scope so the whole timing budget
+		// is auditable in one place.
 		overallTimeout := h.Timeout
 		if overallTimeout <= 0 || overallTimeout > sentinelMaxWait {
 			overallTimeout = sentinelMaxWait
