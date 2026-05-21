@@ -131,6 +131,25 @@ func assertSessionDestroyed(t *testing.T, sessionName string) {
 	}
 }
 
+// TestAtomicWrite_AC12 exercises step 02-34 AC-12: atomic write (tmp +
+// rename) → handler reads a complete file on the first try → no retry
+// path entered. Validates ADR-0002 atomic-write protocol on the happy path.
+func TestAtomicWrite_AC12(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	outcome, _, sessionName := runRaceLoopHarness(t, raceLoopHarness{
+		mode:    "ready_then_write_success_atomic",
+		timeout: 5 * time.Second,
+		runID:   "ac12-int",
+		nodeID:  "ac12_node",
+	})
+	if outcome.Status != runtime.StatusSuccess {
+		t.Fatalf("status = %q, want StatusSuccess (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+	assertSessionDestroyed(t, sessionName)
+}
+
 // TestStatusExtrasIgnored_AC10g exercises step 02-33 AC-10g: a valid
 // success payload with extra unknown fields parses cleanly (lenient JSON).
 // Documents the lenient-parsing choice per B-CRIT-5 question #5; standard

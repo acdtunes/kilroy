@@ -300,6 +300,18 @@ case "$mode" in
     fi
     while true; do sleep 1; done ;;
 
+  ready_then_write_success_atomic)
+    # AC-12 atomic write success — prints PromptPrefix, writes status.tmp then
+    # renames atomically to status. Happy path under the ADR-0002 atomic-write
+    # protocol; no retry path should be entered.
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b\n' "${promptPrefix}" > /dev/tty
+    if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+      printf '%s' '{"status":"success"}' > "${KILROY_STAGE_STATUS_PATH}.tmp"
+      mv "${KILROY_STAGE_STATUS_PATH}.tmp" "${KILROY_STAGE_STATUS_PATH}"
+    fi
+    while true; do sleep 1; done ;;
+
   ready_then_write_malformed_persistent)
     # AC-10 status_parse_error persistent — prints PromptPrefix, writes
     # unparseable JSON to KILROY_STAGE_STATUS_PATH, then idles forever. The
