@@ -120,6 +120,28 @@ case "$mode" in
       sleep 0.1
     done ;;
 
+  never_ready_not_logged_in)
+    # AC-22 broken-auth negative smoke — defeat BOTH WaitForReady signals.
+    #
+    # Structurally identical to `oscillating_no_prompt_prefix` but with the
+    # specific "Not logged in" content carrying diagnostic value for the
+    # broken-auth scenario classified by ADR-0005 R5 as `ready_timeout`
+    # (B-SIG-F caveat: auth_failed subtype amendment is post-v1).
+    #
+    # Each iteration prints a fresh "Not logged in" line containing a
+    # nanosecond timestamp so every pane snapshot differs — the cycle period
+    # (~100 ms) is shorter than the handler's poll interval (200 ms) so the
+    # secondary "pane stable" signal cannot latch. The primary PromptPrefix
+    # signal cannot latch either because '❯' never appears.
+    #
+    # The loop runs unbounded; the handler destroys the session after
+    # WaitForReady returns its timeout error.
+    while true; do
+      ts=$(date +%s%N 2>/dev/null || date +%s)
+      printf 'Not logged in (ts=%s)\n' "$ts" > /dev/tty
+      sleep 0.1
+    done ;;
+
   emit_120_lines_then_prompt)
     # AC-23a B-SIG-6 — print 120 unique output lines, then PromptPrefix, then idle.
     # Tests WaitForIdle capture depth: with depth 10 the prompt scrolls off; depth >= 30 sees it.

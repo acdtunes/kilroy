@@ -1895,6 +1895,199 @@ func TestReadyTimeout_AC7_TransientInfra(t *testing.T) {
 	}
 }
 
+// writeFakeClaudeNeverReadyNotLoggedIn installs the testdata/fake-claude.sh
+// fixture under the name "claude" in dir, returning the script path. The
+// fixture's "never_ready_not_logged_in" mode (selected via ACD_SLING_FAKE_CLAUDE_MODE)
+// emits a fresh "Not logged in (ts=<ns>)" line every ~100 ms that NEVER contains
+// the claude PromptPrefix '❯'. The faster-than-poll cadence with monotonically
+// changing nanosecond timestamps defeats BOTH the primary PromptPrefix-detect
+// signal AND the secondary "pane content stable for N polls" signal in
+// WaitForReady, forcing a genuine ready_timeout (B-CRIT-4 broken-auth case
+// classified by ADR-0005 R5 as ready_timeout, B-SIG-F caveat: auth_failed
+// subtype amendment is post-v1).
+func writeFakeClaudeNeverReadyNotLoggedIn(t *testing.T, dir string) string {
+	t.Helper()
+	src := filepath.Join("tmux", "testdata", "fake-claude.sh")
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read fake-claude.sh fixture: %v", err)
+	}
+	script := filepath.Join(dir, "claude")
+	if err := os.WriteFile(script, data, 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+	return script
+}
+
+// TestBrokenAuth_AC22_ReadyTimeout is the B-CRIT-4 mandatory negative smoke
+// for the broken-auth case: when the claude TUI launches but is in a logged-out
+// state and never reaches a ready prompt (printing "Not logged in" repeatedly
+// with millisecond timestamps that defeat both WaitForReady signals), the
+// handler MUST translate the exhaustion into a transient-infra outcome with
+// the `ready_timeout` subtype (ADR-0005 R5: broken-auth is classified as
+// ready_timeout in v1; B-SIG-F caveat: an `auth_failed` subtype amendment is
+// post-v1 work).
+//
+// Scenario (AC-22): given a real tmux server, a fake claude on PATH running
+// the `never_ready_not_logged_in` mode (prints "Not logged in (ts=<ns>)" each
+// ~100 ms with a changing timestamp so neither poll-snapshot ever matches a
+// previous one and '❯' never appears), the registry's default claude template
+// (PromptPrefix='❯', PromptMode='tmux_paste', StartupTimeout=2s), and the
+// handler's secondary "pane stable for 3 consecutive 200ms polls" R2 signal,
+// invoking TmuxAgentHandler.Execute MUST produce — within roughly 3 seconds —
+// an Outcome carrying the transient-infra failure-class contract:
+//
+//  1. Outcome.Status == StatusFail
+//  2. Meta["failure_subtype"] == "ready_timeout"
+//  3. FailureReason contains '❯' OR mentions the KILROY_ANTHROPIC_PROMPT_MODE
+//     remediation hint (operator triage aid)
+//  4. progress.ndjson contains {"event":"tmux_paste_failure",
+//     "subtype":"ready_timeout", ...} (ADR-0005 R8 telemetry)
+//  5. No tmux session with this run's name exists on the test socket
+//     (handler MUST DestroySession on the timeout path — no pane leaks)
+//
+// Structurally this is the same exhaust-both-signals path as AC-7
+// (TestReadyTimeout_AC7_TransientInfra), but the fake's content carries the
+// specific "Not logged in" diagnostic so a future amendment to differentiate
+// auth_failed from ready_timeout has a regression anchor (B-SIG-F amendment
+// would update only the assertion 2 subtype, leaving the rest unchanged).
+func TestBrokenAuth_AC22_ReadyTimeout(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+
+	// Rung 1 of the PromptMode ladder must not win: ensure the per-provider env
+	// var is unset so the template default (rung 3 = "tmux_paste") decides.
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	// Install the broken-auth fake claude. PATH-prepend is NOT sufficient on
+	// hosts where the real `claude` binary is already installed (mirrors the
+	// AC-7 commentary); point the template's Binary at the ABSOLUTE PATH of
+	// the fake so the handler's BuildCommand emits an absolute path and the
+	// shell has no PATH resolution to do.
+	scriptDir := t.TempDir()
+	fakeScriptPath := writeFakeClaudeNeverReadyNotLoggedIn(t, scriptDir)
+	t.Setenv("ACD_SLING_FAKE_CLAUDE_MODE", "never_ready_not_logged_in")
+
+	// Use the registry's default Claude template (PromptPrefix='❯',
+	// PromptMode='tmux_paste') but (a) point Binary at the absolute fake
+	// script path and (b) tighten StartupTimeout for fast test execution.
+	// AC-22 budgets ~3 s end-to-end: 2 s primary timeout + ~0.6 s for the
+	// secondary "pane stable for 3 polls × 200 ms" fallback + small overhead
+	// for tmux startup and DestroySession.
+	reg := templates.DefaultRegistry()
+	claudeTmpl := reg.Get("claude")
+	if claudeTmpl == nil {
+		t.Fatalf("registry missing claude template")
+	}
+	claudeTmpl.Binary = fakeScriptPath
+	claudeTmpl.StartupTimeout = 2 * time.Second
+	reg.Register(*claudeTmpl)
+
+	// Kill any pre-existing tmux server on this socket so the new server
+	// inherits THIS test's PATH (with the fake claude first). Symmetric with
+	// AC-7's cleanup discipline.
+	_ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	node := model.NewNode("ac22_int_node")
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt"] = "this prompt will never be paste — claude is logged out"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	const runID = "ac22-int"
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			LogsRoot: logsRoot,
+			Options:  engine.RunOptions{RunID: runID},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	// Sanity: the handler must hard-fail well within the test's 30 s envelope.
+	// AC-22 budgets ~3 s (2 s primary + 0.6 s secondary + overhead). Allow up
+	// to 10 s to absorb CI jitter without masking a real wedge.
+	if elapsed > 10*time.Second {
+		t.Errorf("Execute took %v, want < 10s (AC-22 budgets ~3s)", elapsed)
+	}
+
+	// Assertion 1: Status is fail.
+	if outcome.Status != runtime.StatusFail {
+		t.Fatalf("status = %q, want StatusFail (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+
+	// Assertion 2: Meta carries the failure-class contract with the
+	// ready_timeout subtype (broken-auth classified as ready_timeout per
+	// ADR-0005 R5; B-SIG-F caveat documented above).
+	if outcome.Meta == nil {
+		t.Fatalf("Meta == nil, want failure_subtype")
+	}
+	if got, want := outcome.Meta["failure_subtype"], "ready_timeout"; got != want {
+		t.Errorf("Meta[failure_subtype] = %v, want %q", got, want)
+	}
+
+	// Assertion 3: FailureReason contains '❯' OR mentions the
+	// KILROY_ANTHROPIC_PROMPT_MODE remediation hint. Either signal gives an
+	// operator triaging the outcome enough context to chase the root cause —
+	// today the WaitForReady error format embeds the prompt prefix as a
+	// quoted string, so the '❯' branch is what we observe; the remediation
+	// branch is a forward-compatible alternative if a future revision
+	// rewrites the FailureReason to lead with the env-var hint.
+	hasMarker := strings.Contains(outcome.FailureReason, "❯") ||
+		strings.Contains(outcome.FailureReason, "KILROY_ANTHROPIC_PROMPT_MODE")
+	if !hasMarker {
+		t.Errorf("FailureReason = %q, want to contain '❯' or 'KILROY_ANTHROPIC_PROMPT_MODE'", outcome.FailureReason)
+	}
+
+	// Assertion 4: progress.ndjson contains the R8 telemetry event.
+	events := readProgressEvents(t, logsRoot)
+	var foundTelemetry bool
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "ready_timeout" {
+			foundTelemetry = true
+			break
+		}
+	}
+	if !foundTelemetry {
+		t.Errorf("progress.ndjson did not contain {event:tmux_paste_failure, subtype:ready_timeout}; got %d events: %+v", len(events), events)
+	}
+
+	// Assertion 5: handler MUST destroy the tmux session it created. A leaked
+	// pane would leave an orphan agent process printing "Not logged in"
+	// indefinitely on the host.
+	expectedSession := buildSessionName(runID, node.ID)
+	out, _ := exec.Command("tmux", "-u", "-L", testSocket, "list-sessions", "-F", "#{session_name}").CombinedOutput()
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(line) == expectedSession {
+			t.Errorf("tmux session %q exists after broken-auth ready_timeout; expected handler to destroy session on timeout path", expectedSession)
+		}
+	}
+}
+
 // TestREPLReadyProbe_AC15_Positive — paired integration for ADR-0005 R6 positive case.
 // SKIPPED pending full tmux_paste branch wiring (steps 02-21+ WaitForReady +
 // SendInputBracketed + status-file race). When upstream lands, remove t.Skip
