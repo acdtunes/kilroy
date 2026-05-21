@@ -276,6 +276,18 @@ case "$mode" in
     fi
     while true; do sleep 1; done ;;
 
+  ready_then_write_full_fail_payload)
+    # AC-10f agent-reported fail with full payload (failure_reason +
+    # failure_subtype). The handler must surface these in Outcome.FailureReason
+    # and Outcome.Meta. No tmux_paste_failure event.
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b\n' "${promptPrefix}" > /dev/tty
+    if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+      printf '%s' '{"status":"fail","failure_reason":"bd close blocked by blockers","failure_subtype":"bead_blocked"}' > "${KILROY_STAGE_STATUS_PATH}.tmp"
+      mv "${KILROY_STAGE_STATUS_PATH}.tmp" "${KILROY_STAGE_STATUS_PATH}"
+    fi
+    while true; do sleep 1; done ;;
+
   ready_then_write_malformed_persistent)
     # AC-10 status_parse_error persistent — prints PromptPrefix, writes
     # unparseable JSON to KILROY_STAGE_STATUS_PATH, then idles forever. The

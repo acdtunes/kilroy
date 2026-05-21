@@ -131,6 +131,41 @@ func assertSessionDestroyed(t *testing.T, sessionName string) {
 	}
 }
 
+// TestStatusFullFailPayload_AC10f exercises step 02-32 AC-10f: agent-reported
+// fail with full payload (failure_reason + failure_subtype). Payload fields
+// are surfaced in Outcome.FailureReason and Outcome.Meta. NO
+// tmux_paste_failure event. End-to-end SIG-C agent->engine fail path.
+func TestStatusFullFailPayload_AC10f(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	outcome, events, sessionName := runRaceLoopHarness(t, raceLoopHarness{
+		mode:    "ready_then_write_full_fail_payload",
+		timeout: 5 * time.Second,
+		runID:   "ac10f-int",
+		nodeID:  "ac10f_node",
+	})
+	if outcome.Status != runtime.StatusFail {
+		t.Fatalf("status = %q, want StatusFail (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+	if got, want := outcome.FailureReason, "bd close blocked by blockers"; got != want {
+		t.Errorf("FailureReason = %q, want %q", got, want)
+	}
+	if got, want := outcome.Meta["failure_subtype"], "bead_blocked"; got != want {
+		t.Errorf("Meta[failure_subtype] = %v, want %q", got, want)
+	}
+	if got, want := outcome.Meta["failure_class"], "deterministic"; got != want {
+		t.Errorf("Meta[failure_class] = %v, want %q", got, want)
+	}
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" {
+			t.Errorf("agent-reported fail must NOT emit tmux_paste_failure event; found %+v", ev)
+			break
+		}
+	}
+	assertSessionDestroyed(t, sessionName)
+}
+
 // TestStatusFailNoReason_AC10e exercises step 02-31 AC-10e: agent-reported
 // fail with no failure_reason field. Outcome.Status=Fail; class=deterministic
 // (default per ADR-0004); FailureReason synthesized; NO tmux_paste_failure
