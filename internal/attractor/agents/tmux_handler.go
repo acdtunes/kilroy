@@ -58,6 +58,16 @@ const (
 	sentinelMaxWait          = 30 * time.Second
 	parseErrorRetryBackoff   = 100 * time.Millisecond
 	idleConsecutivePollLimit = 8
+
+	// bdPollTimeout caps the per-iteration `bd show --json` invocation in
+	// tryReadBeadStatus. The bd-close secondary signal (race-loop condition
+	// 2) is best-effort: bd availability can be degraded by server
+	// contention or temporary network blips. Without a bound, a slow bd
+	// call (>>100ms) serializes the entire race loop, blowing the
+	// sentinelPollInterval cadence and masking fast primary-sentinel
+	// writes. On timeout we silently return ("", false) so the next
+	// iteration retries — no error escalation, no telemetry spike.
+	bdPollTimeout = 300 * time.Millisecond
 )
 
 // ResolveKilroySocket returns the effective tmux socket name.
@@ -1216,17 +1226,29 @@ func tryReadStageStatus(exec *engine.Execution) stageStatusReadOutcome {
 // (status, true) when the JSON envelope contains a non-empty "status" field.
 // Used by the race loop as the secondary completion signal per
 // ADDENDUM-handler-race-loop.md condition 2 (bd-close fallback). The probe is
-// best-effort: any error (bd missing, unparseable JSON, missing field) yields
-// ("", false) so callers can continue polling the primary sentinel without
-// disruption.
+// best-effort: any error (bd missing, unparseable JSON, missing field, or
+// timeout exceeding bdPollTimeout) yields ("", false) so callers can
+// continue polling the primary sentinel without disruption.
+//
+// Phase 4 fix #3: previously exec.Command(...).Output() was unbounded —
+// under bd-server contention a single call could take seconds, blocking
+// the entire race-loop iteration and defeating the sentinelPollInterval
+// cadence. Now bounded by exec.CommandContext with a bdPollTimeout
+// deadline; on timeout we return ("", false) and the next iteration
+// retries. Wall-clock cap per poll is therefore bdPollTimeout
+// (~300ms) instead of unbounded.
 func tryReadBeadStatus(beadID string) (string, bool) {
 	id := strings.TrimSpace(beadID)
 	if id == "" {
 		return "", false
 	}
-	cmd := exec.Command("bd", "show", id, "--json")
+	ctx, cancel := context.WithTimeout(context.Background(), bdPollTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bd", "show", id, "--json")
 	out, err := cmd.Output()
 	if err != nil {
+		// Includes context.DeadlineExceeded — bd took >bdPollTimeout.
+		// Treat as "no signal yet" and let the next iteration retry.
 		return "", false
 	}
 	var envelope struct {
