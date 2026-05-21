@@ -2,6 +2,8 @@
 package tmux
 
 import (
+	"fmt"
+	"os"
 	"strings"
 	"time"
 )
@@ -13,6 +15,44 @@ const (
 	enterVerifyWait = 500 * time.Millisecond
 	enterMaxRetries = 3
 )
+
+// SendInputBracketed delivers text as a single bracketed-paste event followed
+// by Enter. The pane process sees ESC[200~, the verbatim text, then ESC[201~,
+// allowing it to treat the multi-line payload as one input (instead of N
+// keystrokes separated by Enters). Mirrors bin/acd:587-590 — set-buffer +
+// paste-buffer -p + Enter.
+//
+// Use SendInputBracketed when the agent supports bracketed paste (PromptMode
+// "tmux_paste"). Use SendInput for literal-keystroke mode.
+func (m *Manager) SendInputBracketed(session, text string) error {
+	m.acquireInputLock(session)
+	defer m.releaseInputLock(session)
+
+	// Unique buffer name per call so concurrent sessions can't collide.
+	bufName := fmt.Sprintf("kilroy-paste-%d-%d", os.Getpid(), time.Now().UnixNano())
+
+	// Step 1: stash text in a tmux paste buffer. The `--` terminator prevents
+	// tmux from interpreting any leading `-` in `text` as a flag.
+	if _, err := m.run("set-buffer", "-b", bufName, "--", text); err != nil {
+		return err
+	}
+
+	// Step 2: paste the buffer into the pane with bracketed-paste markers
+	// (-p). The -d flag deletes the buffer after pasting, so we don't leak
+	// state across calls.
+	if _, err := m.run("paste-buffer", "-d", "-b", bufName, "-p", "-t", session); err != nil {
+		return err
+	}
+
+	// Brief settle so the pane process drains the paste before Enter.
+	time.Sleep(enterDebounce)
+
+	// Step 3: submit. Bracketed paste itself does not commit input.
+	if _, err := m.run("send-keys", "-t", session, "Enter"); err != nil {
+		return err
+	}
+	return nil
+}
 
 // SendInput sends text to a session, followed by Enter.
 // Serialized per-session to prevent interleaving.
