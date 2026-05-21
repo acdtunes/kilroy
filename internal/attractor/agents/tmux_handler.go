@@ -159,7 +159,7 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 	case "arg":
 		// Legacy code path below — fall through unchanged.
 	case "tmux_paste":
-		return h.runTmuxPasteArm(ctx, exec, node, tmpl, toolName, effectiveMode)
+		return h.runTmuxPasteArm(ctx, exec, node, tmpl, effectiveMode)
 	default:
 		// Unknown PromptMode — defensive hard fail (ADR-0004
 		// `unknown_prompt_mode`, deterministic). No tmux session has been
@@ -393,7 +393,11 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 // 600+ LOC tmux_paste pipeline lives as a single auditable method. Body
 // preserved byte-identical (apart from indentation) — same telemetry events,
 // same failure subtypes, same timing constants, same exit-code mapping.
-func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Execution, node *model.Node, tmpl *templates.Template, toolName string, effectiveMode string) (runtime.Outcome, error) {
+func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Execution, node *model.Node, tmpl *templates.Template, effectiveMode string) (runtime.Outcome, error) {
+	// toolName == tmpl.Name by construction at the call site (Templates.Get
+	// returns a *Template whose Name field equals the lookup key — see
+	// registry.go). Derive locally instead of accepting a redundant param.
+	toolName := tmpl.Name
 	runID := ""
 	if exec != nil && exec.Engine != nil {
 		runID = exec.Engine.Options.RunID
