@@ -170,6 +170,18 @@ func TestResolveEffectivePromptMode_AC19b_AllEmpty(t *testing.T) {
 	}
 }
 
+// TestResolveEffectivePromptMode_AC19_TemplateDefault asserts rung 3 of the
+// PromptMode resolution ladder (ADR-0005 R4): when KILROY_ANTHROPIC_PROMPT_MODE
+// is unset (envValue="") and the node has no prompt_mode attribute (nodeAttr=""),
+// the template's PromptMode default wins. This pins the third rung — between
+// the per-invocation/per-DOT overrides above and the safety fallback below.
+func TestResolveEffectivePromptMode_AC19_TemplateDefault(t *testing.T) {
+	got := resolveEffectivePromptMode("", "", "tmux_paste")
+	if got != "tmux_paste" {
+		t.Fatalf("resolveEffectivePromptMode(\"\", \"\", \"tmux_paste\") = %q, want %q", got, "tmux_paste")
+	}
+}
+
 // writeFakeClaudeEchoArgvThenReady creates a bash script that simulates the
 // fake-claude `echo_argv_then_ready` mode used by AC-14a-int: echoes argv
 // (prefixed with [claude]) to stdout, prints the prompt prefix, writes a
