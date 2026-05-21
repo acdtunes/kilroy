@@ -239,6 +239,18 @@ case "$mode" in
     fi
     while true; do sleep 1; done ;;
 
+  ready_then_write_missing_field)
+    # AC-10c missing required field — payload parses as JSON but has no
+    # 'status' field. The handler must classify as status_parse_error
+    # (deterministic) because the schema-required field is absent.
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b\n' "${promptPrefix}" > /dev/tty
+    if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+      printf '%s' '{"foo":"bar"}' > "${KILROY_STAGE_STATUS_PATH}.tmp"
+      mv "${KILROY_STAGE_STATUS_PATH}.tmp" "${KILROY_STAGE_STATUS_PATH}"
+    fi
+    while true; do sleep 1; done ;;
+
   ready_then_write_malformed_persistent)
     # AC-10 status_parse_error persistent — prints PromptPrefix, writes
     # unparseable JSON to KILROY_STAGE_STATUS_PATH, then idles forever. The
