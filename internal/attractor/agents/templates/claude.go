@@ -64,6 +64,15 @@ func Claude() Template {
 		// chosen against Claude Code v2.1.146; revisit if a major UI revision
 		// changes the boot sequence. See acd-city-8kt smoke-test diagnosis.
 		PostReadySettle: 2500 * time.Millisecond,
+		// Post-sentinel grace lets claude run `bd close`, make a final
+		// commit, and exit cleanly after writing the success sentinel.
+		// Without it the race loop's instant teardown kills claude mid-
+		// bd close and the bead is left in_progress — observed in
+		// acd-city-0j7 smoke 4. 5s is empirical against Claude Code
+		// v2.1.147: bd close typically takes 0.5-1.5s, a final commit
+		// (if any) adds a second or two, and claude's exit handler runs
+		// in ms.
+		PostSentinelGrace: 5 * time.Second,
 	}
 }
 

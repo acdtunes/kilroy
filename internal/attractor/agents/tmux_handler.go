@@ -703,6 +703,29 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 		}
 	}
 	wait := h.waitForStatusFile(ctx, exec, sessionName, beadID, tmpl.BusyIndicators, tmpl.PromptPrefix, time.Now().Add(overallTimeout))
+	// On success arms, grant the agent a brief grace window to finish
+	// post-sentinel housekeeping (bd close, final commit, clean exit)
+	// before the handler force-destroys the session. The documented agent
+	// contract — "the crafter owns the bead lifecycle: claim, notes,
+	// close" — is impossible to honor without this window: the race loop's
+	// ~100ms poll cadence kills the pane essentially the moment the
+	// sentinel lands. See acd-city-0j7. Failure arms get no grace — the
+	// pane is already terminal.
+	isSuccess := wait.BeadCloseDetected ||
+		(wait.FinalStatusSet && !wait.FinalStatus.ParseError && !wait.FinalStatus.InvalidEnum && strings.EqualFold(wait.FinalStatus.Status, "success"))
+	if isSuccess && tmpl.PostSentinelGrace > 0 {
+		exited := h.awaitPaneExitOrTimeout(sessionName, tmpl.PostSentinelGrace)
+		if !exited && exec != nil && exec.Engine != nil {
+			exec.Engine.AppendProgress(map[string]any{
+				"event":   "tmux_paste_grace_expired",
+				"subtype": "post_sentinel_grace_expired",
+				"node_id": node.ID,
+				"tool":    toolName,
+				"session": sessionName,
+				"grace":   tmpl.PostSentinelGrace.String(),
+			})
+		}
+	}
 	capturedOutput, _ := h.Tmux.CaptureOutput(sessionName, 0)
 	if stageDir != "" && strings.TrimSpace(capturedOutput) != "" {
 		_ = os.WriteFile(filepath.Join(stageDir, "response.md"), []byte(capturedOutput), 0o644)
@@ -1170,6 +1193,26 @@ type stageStatusReadOutcome struct {
 // directly without going through the factory), fall back to
 // sentinelMaxWaitFallback so the race loop has a finite deadline rather than
 // hanging forever. Pure function: no IO, no globals.
+// awaitPaneExitOrTimeout polls the tmux pane's health up to `grace`, returning
+// true if the pane exited on its own before the window expired and false if
+// the window expired with the pane still alive. Poll cadence is shared with
+// the race loop (sentinelPollInterval) so the helper participates in the same
+// timing budget operators tune for. Used to grant agents a small completion
+// window after the race loop detects success — see Template.PostSentinelGrace.
+func (h *TmuxAgentHandler) awaitPaneExitOrTimeout(sessionName string, grace time.Duration) bool {
+	if grace <= 0 {
+		return false
+	}
+	deadline := time.Now().Add(grace)
+	for time.Now().Before(deadline) {
+		if h.Tmux.CheckHealth(sessionName) == tmux.PaneDead {
+			return true
+		}
+		time.Sleep(sentinelPollInterval)
+	}
+	return h.Tmux.CheckHealth(sessionName) == tmux.PaneDead
+}
+
 func resolveOverallTimeout(configured time.Duration) time.Duration {
 	if configured <= 0 {
 		return sentinelMaxWaitFallback
