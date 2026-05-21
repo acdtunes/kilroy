@@ -68,6 +68,21 @@ const (
 	// writes. On timeout we silently return ("", false) so the next
 	// iteration retries — no error escalation, no telemetry spike.
 	bdPollTimeout = 300 * time.Millisecond
+
+	// tailDrainGrace gives the JSONL tailer time to pick up final lines
+	// written by the agent just before WaitForExit returns, before we
+	// cancel the tailer's context. Without this window, the last burst
+	// of agent events (final message, tool-use record, completion
+	// summary) can be dropped because cancel arrives mid-poll on the
+	// 500ms tailer cadence (see agentlog.TailConfig{PollInterval}).
+	tailDrainGrace = 600 * time.Millisecond
+
+	// startupDialogPollInterval is the poll cadence for dismissing
+	// startup dialogs (claude OAuth prompt, gemini license-accept, etc.).
+	// Also reused as the inter-keystroke delay when sending dismissal
+	// keys so the TUI's input handler observes distinct events instead
+	// of a single buffered burst.
+	startupDialogPollInterval = 200 * time.Millisecond
 )
 
 // ResolveKilroySocket returns the effective tmux socket name.
@@ -303,7 +318,7 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 	// Stop the real-time log tailer — give it a moment to drain remaining lines.
 	if tailCancel != nil {
 		// Brief sleep to let the tailer pick up final lines written before exit.
-		time.Sleep(600 * time.Millisecond)
+		time.Sleep(tailDrainGrace)
 		tailCancel()
 	}
 
@@ -1067,14 +1082,14 @@ func (h *TmuxAgentHandler) handleStartupDialog(session string, dialog templates.
 		if detected {
 			for _, key := range dialog.Keys {
 				h.Tmux.SendKeys(session, key)
-				time.Sleep(200 * time.Millisecond)
+				time.Sleep(startupDialogPollInterval)
 			}
 			if dialog.DelayAfter > 0 {
 				time.Sleep(dialog.DelayAfter)
 			}
 			return
 		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(startupDialogPollInterval)
 	}
 }
 
