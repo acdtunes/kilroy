@@ -131,6 +131,33 @@ func assertSessionDestroyed(t *testing.T, sessionName string) {
 	}
 }
 
+// TestStatusParseErrorThenValid_AC10b exercises step 02-28 AC-10b: when the
+// agent writes malformed JSON initially but overwrites with a valid success
+// payload within the retry window, the race loop retries and succeeds.
+// Positive case for the ADR-0002 retry policy — partial-write tail under a
+// non-atomic agent should still succeed on retry.
+func TestStatusParseErrorThenValid_AC10b(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	outcome, events, sessionName := runRaceLoopHarness(t, raceLoopHarness{
+		mode:    "ready_then_write_malformed_then_valid",
+		timeout: 5 * time.Second,
+		runID:   "ac10b-int",
+		nodeID:  "ac10b_node",
+	})
+	if outcome.Status != runtime.StatusSuccess {
+		t.Fatalf("status = %q, want StatusSuccess (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" {
+			t.Errorf("unexpected tmux_paste_failure on success path: %+v", ev)
+			break
+		}
+	}
+	assertSessionDestroyed(t, sessionName)
+}
+
 // TestStatusParseError_AC10 exercises step 02-27 AC-10: persistently
 // malformed JSON in the sentinel. Race loop reads, retries after ~100ms
 // (ADR-0002 atomic-write protocol), still parse-error, classifies

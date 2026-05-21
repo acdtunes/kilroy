@@ -225,6 +225,20 @@ case "$mode" in
       sleep 0.2
     done ;;
 
+  ready_then_write_malformed_then_valid)
+    # AC-10b retry succeeds — write malformed JSON first, then ~150ms later
+    # overwrite with a valid success payload (atomic tmp+rename). The handler
+    # must retry after the 100ms backoff and succeed on the second read.
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b\n' "${promptPrefix}" > /dev/tty
+    if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+      printf '%s' '{partial' > "${KILROY_STAGE_STATUS_PATH}"
+      sleep 0.15
+      printf '%s' '{"status":"success"}' > "${KILROY_STAGE_STATUS_PATH}.tmp"
+      mv "${KILROY_STAGE_STATUS_PATH}.tmp" "${KILROY_STAGE_STATUS_PATH}"
+    fi
+    while true; do sleep 1; done ;;
+
   ready_then_write_malformed_persistent)
     # AC-10 status_parse_error persistent — prints PromptPrefix, writes
     # unparseable JSON to KILROY_STAGE_STATUS_PATH, then idles forever. The
