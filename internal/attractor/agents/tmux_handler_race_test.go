@@ -131,6 +131,25 @@ func assertSessionDestroyed(t *testing.T, sessionName string) {
 	}
 }
 
+// TestPrimaryOverFallback_AC12c exercises step 02-36 AC-12c: when both
+// primary (success) and fallback (fail) exist, primary wins (worktree-
+// primary-wins precedence). Pinned per B-CRIT-5 question #6.
+func TestPrimaryOverFallback_AC12c(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	outcome, _, sessionName := runRaceLoopHarness(t, raceLoopHarness{
+		mode:    "ready_then_write_both_paths_different",
+		timeout: 5 * time.Second,
+		runID:   "ac12c-int",
+		nodeID:  "ac12c_node",
+	})
+	if outcome.Status != runtime.StatusSuccess {
+		t.Fatalf("status = %q, want StatusSuccess (primary should win over fallback) (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+	assertSessionDestroyed(t, sessionName)
+}
+
 // TestFallbackPath_AC12b exercises step 02-35 AC-12b: when the agent writes
 // the success sentinel to KILROY_STAGE_STATUS_FALLBACK_PATH (primary stays
 // missing), the race loop reads the fallback and treats as success.

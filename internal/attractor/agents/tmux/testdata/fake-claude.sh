@@ -325,6 +325,22 @@ case "$mode" in
     fi
     while true; do sleep 1; done ;;
 
+  ready_then_write_both_paths_different)
+    # AC-12c primary-over-fallback — write success to primary AND fail to
+    # fallback. The handler must prefer primary when both exist.
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b\n' "${promptPrefix}" > /dev/tty
+    if [[ -n "${KILROY_STAGE_STATUS_FALLBACK_PATH:-}" ]]; then
+      mkdir -p "$(dirname "${KILROY_STAGE_STATUS_FALLBACK_PATH}")" 2>/dev/null || true
+      printf '%s' '{"status":"fail","failure_reason":"stale fallback"}' > "${KILROY_STAGE_STATUS_FALLBACK_PATH}.tmp"
+      mv "${KILROY_STAGE_STATUS_FALLBACK_PATH}.tmp" "${KILROY_STAGE_STATUS_FALLBACK_PATH}"
+    fi
+    if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+      printf '%s' '{"status":"success"}' > "${KILROY_STAGE_STATUS_PATH}.tmp"
+      mv "${KILROY_STAGE_STATUS_PATH}.tmp" "${KILROY_STAGE_STATUS_PATH}"
+    fi
+    while true; do sleep 1; done ;;
+
   ready_then_write_malformed_persistent)
     # AC-10 status_parse_error persistent — prints PromptPrefix, writes
     # unparseable JSON to KILROY_STAGE_STATUS_PATH, then idles forever. The
