@@ -327,12 +327,53 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 			}, nil
 		}
 		// No pane-exit race observed → the pane is still alive after the
-		// readiness probe. Send the prompt via bracketed paste (ADR-0005 R5)
-		// and wait for the agent to write the status sentinel. This is a
-		// minimal forward-port of step 02-25's full `waitForStatusFile` race
-		// loop (per ADDENDUM-handler-race-loop.md) — specifically, the
-		// "send prompt → wait for sentinel-or-pane-exit" arm. The full race
-		// (including bd-secondary signal, idle_no_sentinel, overall timeout
+		// readiness probe. Before sending the real prompt, optionally run the
+		// ADR-0005 R6 REPL-readiness probe (gated on tmpl.EnableReadyProbe).
+		// WaitForReady proved the PromptPrefix appeared in the pane, but the
+		// REPL may still be looking at a stale buffer (prompt printed before
+		// input parser wired). ProbeREPLReadiness sends Space+BSpace via
+		// direct send-keys and verifies the pane snapshot is unchanged after
+		// the round trip — a correctly-functioning REPL performs the standard
+		// "\b \b" cancel-and-overwrite dance, leaving content identical under
+		// ansi normalization. Divergence (visible artifact remains) classifies
+		// as deterministic / unknown_repl_state per ADR-0005 R6 + ADR-0004.
+		// The probe MUST run BEFORE SendInputBracketed so the real prompt is
+		// never delivered to a broken REPL — the negative-path contract is
+		// that no prompt content reaches the pane on probe failure.
+		if tmpl.EnableReadyProbe {
+			if probeErr := tmux.ProbeREPLReadiness(h.Tmux, sessionName, tmux.AnsiNormalize); probeErr != nil {
+				failureReason := fmt.Sprintf("REPL readiness probe failed for tool %q: %v", toolName, probeErr)
+				if exec != nil && exec.Engine != nil {
+					exec.Engine.AppendProgress(map[string]any{
+						"event":   "tmux_paste_failure",
+						"subtype": "unknown_repl_state",
+						"node_id": node.ID,
+						"tool":    toolName,
+						"session": sessionName,
+						"error":   probeErr.Error(),
+					})
+				}
+				_ = h.Tmux.DestroySession(sessionName)
+				return runtime.Outcome{
+					Status:        runtime.StatusFail,
+					FailureReason: failureReason,
+					Meta: map[string]any{
+						"failure_class":   "deterministic",
+						"failure_subtype": "unknown_repl_state",
+					},
+					ContextUpdates: map[string]any{
+						"failure_class": "deterministic",
+						"last_stage":    node.ID,
+					},
+				}, nil
+			}
+		}
+		// Send the prompt via bracketed paste (ADR-0005 R5) and wait for the
+		// agent to write the status sentinel. This is a minimal forward-port
+		// of step 02-25's full `waitForStatusFile` race loop (per
+		// ADDENDUM-handler-race-loop.md) — specifically, the "send prompt →
+		// wait for sentinel-or-pane-exit" arm. The full race (including
+		// bd-secondary signal, idle_no_sentinel, overall timeout
 		// classification) lands in 02-25; here we only need enough to let
 		// the AC-19c paired integration prove the dispatch + paste round-trip
 		// against a fake claude that exits cleanly after receiving the paste.

@@ -27,6 +27,16 @@ func ansiNormalize(text string) string {
 	return csiPattern.ReplaceAllString(stripOSC(text), "")
 }
 
+// AnsiNormalize is the exported alias of ansiNormalize for callers outside the
+// tmux package (notably TmuxAgentHandler in the parent agents package, which
+// passes this to ProbeREPLReadiness as the production-side snapshot comparator
+// per ADR-0005 R6). Behavior is identical; the exported name is required so
+// the handler can satisfy probe.go's contract that "production callers pass
+// ansiNormalize" without breaking the package boundary.
+func AnsiNormalize(text string) string {
+	return ansiNormalize(text)
+}
+
 // stripOSC removes OSC sequences: ESC ] <body> <ST|BEL>.
 // ST is the two-byte sequence ESC \. BEL is 0x07.
 func stripOSC(text string) string {

@@ -46,27 +46,69 @@ case "$mode" in
     # reads bytes one at a time: a Space byte is recorded on the line and any
     # following BSpace (0x08) cancels (overwrites) the prior Space by
     # rewriting the line with the standard "\b \b" ANSI dance. After the
-    # probe round-trip the script just echoes any further inter-paste bytes
-    # to the pane (so the test can observe the real prompt content arriving
-    # post-probe) and writes a status payload to KILROY_STAGE_STATUS_PATH on
-    # EOF / shutdown so the handler observes "success" downstream.
+    # probe round-trip the script echoes any further inter-paste bytes to
+    # the pane (so the test can observe the real prompt content arriving
+    # post-probe).
+    #
+    # SELF-TERMINATION (step 02-37b): in a live tmux pane stdin is a TTY
+    # that never reaches EOF, so the read loop would block forever and the
+    # KILROY_STAGE_STATUS_PATH write would be unreachable. After observing
+    # the Space+BSpace probe sequence (proving the handler ran R6), the
+    # script continues echoing post-probe bytes until it sees one of:
+    #   - the bracketed-paste END marker (ESC [ 2 0 1 ~) emitted by tmux's
+    #     bracketed-paste protocol via SendInputBracketed, OR
+    #   - a 0x04 (EOT) byte sent by the handler's send-keys C-d after the
+    #     paste (kept as a belt-and-suspenders termination signal).
+    # Either terminator exits the loop deterministically so the success
+    # sentinel write below executes, making AC-15's "agent completed"
+    # contract observable.
     promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
     printf "${promptPrefix} " > /dev/tty
     stty raw -echo 2>/dev/null || true
+    probe_complete=0
+    space_seen=0
+    # End-marker buffer: tracks tail of recent bytes to detect ESC[201~.
+    end_marker_tail=""
     while IFS= read -rn1 -d '' byte; do
       case "$byte" in
         ' ')
-          printf ' ' > /dev/tty ;;
+          printf ' ' > /dev/tty
+          if [[ $probe_complete -eq 0 ]]; then
+            space_seen=1
+          fi
+          ;;
         $'\x08'|$'\x7f')
-          printf '\b \b' > /dev/tty ;;
+          printf '\b \b' > /dev/tty
+          if [[ $space_seen -eq 1 && $probe_complete -eq 0 ]]; then
+            probe_complete=1
+          fi
+          ;;
+        $'\x04')
+          # C-d / EOT — handler post-paste terminator. Break the loop.
+          break
+          ;;
         *)
-          printf '%s' "$byte" > /dev/tty ;;
+          printf '%s' "$byte" > /dev/tty
+          # Track last 6 bytes to spot the bracketed-paste END marker
+          # ESC [ 2 0 1 ~ (\x1b\x5b\x32\x30\x31\x7e). Once seen we know
+          # the handler finished delivering the prompt and can exit.
+          end_marker_tail="${end_marker_tail}${byte}"
+          if [[ ${#end_marker_tail} -gt 6 ]]; then
+            end_marker_tail="${end_marker_tail: -6}"
+          fi
+          if [[ "$end_marker_tail" == $'\x1b[201~' ]]; then
+            break
+          fi
+          ;;
       esac
     done
     if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
       printf '%s' '{"status":"success"}' > "${KILROY_STAGE_STATUS_PATH}.tmp"
       mv "${KILROY_STAGE_STATUS_PATH}.tmp" "${KILROY_STAGE_STATUS_PATH}"
     fi
+    # Idle briefly so the handler's race loop has a chance to observe the
+    # sentinel before pane exit triggers the alternate (pane-dead) arm.
+    sleep 0.5
     exit 0 ;;
 
   ready_then_echo_broken)
