@@ -196,6 +196,34 @@ func TestResolveEffectivePromptMode_AC18_NodeAttrWins(t *testing.T) {
 	}
 }
 
+// TestResolvePerProviderEnvVarName_AC17c asserts the per-provider env-var
+// naming convention codified by ADR-0005 R4: every provider template gets
+// its own KILROY_<PROVIDER>_PROMPT_MODE override so an operator can scope
+// the rung-1 override to a single provider (e.g. Claude paste-mode debug
+// without disturbing Codex/Gemini). The function uppercases the template
+// name verbatim and inserts it into the canonical KILROY_<UPPER>_PROMPT_MODE
+// shape — this is the contract the env-resolution layer in step 02-19 will
+// rely on, so we pin it here as a pure, table-driven check covering the
+// three built-in providers.
+func TestResolvePerProviderEnvVarName_AC17c(t *testing.T) {
+	cases := []struct {
+		tmplName string
+		want     string
+	}{
+		{"claude", "KILROY_CLAUDE_PROMPT_MODE"},
+		{"codex", "KILROY_CODEX_PROMPT_MODE"},
+		{"gemini", "KILROY_GEMINI_PROMPT_MODE"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.tmplName, func(t *testing.T) {
+			got := resolvePerProviderEnvVarName(tc.tmplName)
+			if got != tc.want {
+				t.Fatalf("resolvePerProviderEnvVarName(%q) = %q, want %q", tc.tmplName, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestResolveEffectivePromptMode_AC17_EnvWins asserts rung 1 of the
 // PromptMode resolution ladder (ADR-0005 R4): when KILROY_ANTHROPIC_PROMPT_MODE
 // is set (envValue="arg"), the operator override wins over every other signal —

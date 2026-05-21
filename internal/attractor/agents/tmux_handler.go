@@ -18,7 +18,22 @@ import (
 	"github.com/danshapiro/kilroy/internal/attractor/runtime"
 )
 
-const kilroySocket = "kilroy"
+// DefaultKilroySocket is the tmux socket name used when neither
+// --tmux-socket nor KILROY_TMUX_SOCKET is set.
+const DefaultKilroySocket = "kilroy"
+
+// ResolveKilroySocket returns the effective tmux socket name.
+// Precedence: explicit > KILROY_TMUX_SOCKET env var > DefaultKilroySocket.
+// Pass "" for explicit to defer entirely to env/default.
+func ResolveKilroySocket(explicit string) string {
+	if explicit != "" {
+		return explicit
+	}
+	if v := os.Getenv("KILROY_TMUX_SOCKET"); v != "" {
+		return v
+	}
+	return DefaultKilroySocket
+}
 
 // TmuxAgentHandler invokes LLM CLI tools via tmux sessions.
 type TmuxAgentHandler struct {
@@ -27,10 +42,17 @@ type TmuxAgentHandler struct {
 	Timeout   time.Duration // default timeout per node (0 = 30 min)
 }
 
-// NewTmuxAgentHandler creates a handler with default tmux manager and templates.
+// NewTmuxAgentHandler creates a handler using the default socket resolver
+// (env var KILROY_TMUX_SOCKET if set, else "kilroy").
 func NewTmuxAgentHandler() *TmuxAgentHandler {
+	return NewTmuxAgentHandlerWithSocket("")
+}
+
+// NewTmuxAgentHandlerWithSocket creates a handler bound to an explicit
+// socket name. Pass "" to fall back to env/default.
+func NewTmuxAgentHandlerWithSocket(socket string) *TmuxAgentHandler {
 	return &TmuxAgentHandler{
-		Tmux:      tmux.NewManager(kilroySocket),
+		Tmux:      tmux.NewManager(ResolveKilroySocket(socket)),
 		Templates: templates.DefaultRegistry(),
 		Timeout:   30 * time.Minute,
 	}
@@ -320,6 +342,14 @@ func (h *TmuxAgentHandler) handleStartupDialog(session string, dialog templates.
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+}
+
+// resolvePerProviderEnvVarName returns the per-provider env-var name used to
+// override PromptMode at rung 1 of the resolution ladder (ADR-0005 R4).
+// Convention: KILROY_<UPPER(tmplName)>_PROMPT_MODE — e.g. "claude" maps to
+// "KILROY_CLAUDE_PROMPT_MODE". Pure function: no IO, no globals.
+func resolvePerProviderEnvVarName(tmplName string) string {
+	return "KILROY_" + strings.ToUpper(tmplName) + "_PROMPT_MODE"
 }
 
 // resolveEffectivePromptMode returns the effective PromptMode for an agent
