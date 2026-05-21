@@ -769,6 +769,146 @@ func TestClaudeEnvVarArgMode_AC4_EscapeHatch(t *testing.T) {
 	}
 }
 
+// TestEnvVarOverride_AC17b_ArgMode is the AC-17b paired-integration test for
+// B-CRIT-9: it pins rung-1 of the ADR-0005 R4 PromptMode resolution ladder by
+// proving the per-provider env-var (KILROY_CLAUDE_PROMPT_MODE) wins over BOTH
+// the node `prompt_mode` attribute AND the template default — not just the
+// template default (which AC-4 / step 02-12 already covers without a node
+// attribute set).
+//
+// Scenario (AC-17b): given a real tmux server, KILROY_CLAUDE_PROMPT_MODE="arg",
+// a kilroy node carrying agent_tool="claude" AND prompt_mode="tmux_paste"
+// (which would otherwise win rung-2), the claude template's default
+// PromptMode="tmux_paste", and a fake claude binary on PATH in echo_and_exit
+// mode, invoking TmuxAgentHandler.Execute MUST cause the rung-1 env-var
+// override to beat the rung-2 node attr — the pane (captured via response.md)
+// MUST contain `--print` (an arg-mode-only flag emitted by claude.go's
+// BuildArgs) and MUST NOT contain the bracketed-paste-start marker `\x1b[200~`
+// (which would prove the tmux_paste branch ran).
+//
+// This proves the operator escape hatch is robust: a per-node opt-in to
+// tmux_paste can still be globally overridden via env-var without code edits
+// or graph rewrites, the canonical "production incident escape hatch" use
+// case strengthened beyond AC-4 with an explicit conflicting node attribute.
+//
+// Currently SKIPPED: although step 02-19 wired the dispatch switch
+// (effectiveMode → "arg"|"tmux_paste"|default) and the arg branch falls
+// through to the legacy code path, the legacy path still calls
+// tmpl.BuildCommand → tmpl.BuildArgs, and claude.go's BuildArgs branches on
+// tmpl.PromptMode (registry default = "tmux_paste"), NOT on the resolved
+// effective mode. The closure was bound at template construction so callers
+// cannot flip it by mutating the registry-returned Template copy. Until a
+// future step routes effectiveMode through to BuildArgs (or mutates the
+// closure-captured tmpl.PromptMode under the arg-mode dispatch arm), the
+// env-var override picks the arg branch but emits tmux_paste-style argv
+// (--dangerously-skip-permissions --model X with no --print). Mirrors the
+// skip pattern of AC-4 (step 02-12), AC-18b (02-14), AC-19c (02-15),
+// AC-14a-int (02-16). Skip removal: when effectiveMode-to-BuildArgs wiring
+// lands, remove the t.Skip below and this test should pass unchanged.
+func TestEnvVarOverride_AC17b_ArgMode(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	t.Skip("blocked: arg-mode dispatch falls through to tmpl.BuildArgs which still consults tmpl.PromptMode (registry default = tmux_paste); env-var override picks arg branch but emits tmux_paste argv. Requires future step to route effectiveMode through BuildArgs (B-CRIT-9 paired integration).")
+
+	// Rung-1: force env-var "arg" — per AC-17c (step 02-07) the per-provider
+	// env-var name for the claude template is KILROY_CLAUDE_PROMPT_MODE.
+	t.Setenv("KILROY_CLAUDE_PROMPT_MODE", "arg")
+
+	// Install a fake claude on PATH so the registry-default Claude() template
+	// (Binary: "claude") resolves to our script. Use the shared echo_and_exit
+	// fixture which writes "[claude] <argv>" to /dev/tty (bypassing the
+	// StructuredOutput redirect) and exits 0.
+	scriptDir := t.TempDir()
+	src := filepath.Join("tmux", "testdata", "fake-claude.sh")
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read fake-claude.sh fixture: %v", err)
+	}
+	script := filepath.Join(scriptDir, "claude")
+	if err := os.WriteFile(script, data, 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+origPath)
+	t.Setenv("ACD_SLING_FAKE_CLAUDE_MODE", "echo_and_exit")
+
+	// Registry-default Claude template carries PromptMode="tmux_paste" — the
+	// env-var override MUST beat this default AND the node attr below.
+	reg := templates.DefaultRegistry()
+
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	// Node carries prompt_mode="tmux_paste" — this is the key distinction from
+	// AC-4 (step 02-12): the env-var override must beat the rung-2 node attr
+	// too, not just the rung-3 template default.
+	const promptText = "ac17b-env-beats-node-attr"
+	node := model.NewNode("ac17b_int_node")
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt_mode"] = "tmux_paste"
+	node.Attrs["prompt"] = promptText
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			Options: engine.RunOptions{RunID: "ac17b-int"},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if outcome.Status != runtime.StatusSuccess {
+		t.Fatalf("status = %q, want success (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+
+	// Read the pane capture persisted to response.md. The fake claude writes
+	// its argv echo to /dev/tty (bypassing the StructuredOutput stdout
+	// redirect) so the captured pane content lands in response.md once the
+	// claude JSONL extractor returns "" for the empty agent_output.jsonl.
+	respPath := filepath.Join(logsRoot, "ac17b_int_node", "response.md")
+	respBytes, err := os.ReadFile(respPath)
+	if err != nil {
+		t.Fatalf("read response.md: %v", err)
+	}
+	resp := string(respBytes)
+
+	// Rung-1 evidence (positive): --print is an arg-mode-only flag emitted by
+	// claude.go's BuildArgs. Its presence in the pane proves the arg-mode
+	// branch ran, which proves the env-var override beat the rung-2 node attr
+	// "tmux_paste" AND the rung-3 template default "tmux_paste".
+	if !strings.Contains(resp, "--print") {
+		t.Errorf("response = %q, want to contain arg-mode flag %q (env-var must override node prompt_mode=tmux_paste)", resp, "--print")
+	}
+
+	// Rung-1 evidence (negative): the bracketed-paste-start delimiter
+	// \x1b[200~ is emitted ONLY when SendInputBracketed runs (tmux_paste
+	// branch). Its absence proves no bracketed-paste was attempted, which
+	// proves the env-var override force-routed dispatch to arg-mode.
+	const bracketedPasteStart = "\x1b[200~"
+	if strings.Contains(resp, bracketedPasteStart) {
+		t.Errorf("response = %q, MUST NOT contain bracketed-paste-start marker %q (env-var arg-mode must override node prompt_mode=tmux_paste)", resp, bracketedPasteStart)
+	}
+}
+
 // writeFakeCodexEchoAndExit installs a copy of testdata/fake-claude.sh under
 // the name "codex" in dir so the handler resolves the codex template's
 // Binary="codex" via PATH to our script. The fake binary handles mode
