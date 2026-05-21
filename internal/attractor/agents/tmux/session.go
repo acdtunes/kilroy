@@ -113,6 +113,14 @@ func (m *Manager) PanePID(name string) (int, error) {
 
 // PaneExitStatus returns the exit code of a dead pane's process.
 // Returns -1 if the pane is still alive or the status can't be read.
+//
+// CALLER CONTRACT: -1 is a sentinel for "unreadable", not "exited cleanly".
+// A race between pane death and the display-message call to read
+// #{pane_dead_status} can leave the status unreadable even after the
+// pane has clearly died. Callers MUST treat -1 as non-zero (i.e. a
+// crash) — classifying it as a clean exit would silently downgrade a
+// real failure. See tmux_handler.go classifyWaitResult / runTmuxPasteArm
+// pane-exit branches.
 func (m *Manager) PaneExitStatus(name string) int {
 	s, err := m.displayMessage(name, "#{pane_dead_status}")
 	if err != nil {

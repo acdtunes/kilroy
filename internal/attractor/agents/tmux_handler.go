@@ -542,7 +542,12 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 		// Branch on exit code to distinguish two deterministic failures
 		// classified by ADR-0004 with distinct subtypes for operator
 		// triage:
-		//   - exitCode > 0  → pane_exit_nonzero  (AC-8:  crashed)
+		//   - exitCode != 0 → pane_exit_nonzero  (AC-8: crashed or
+		//                     PaneExitStatus sentinel -1 — unreadable
+		//                     #{pane_dead_status} from a pane-death/
+		//                     display-message race; treat as a crash,
+		//                     not a clean exit, to avoid silently
+		//                     downgrading a real failure)
 		//   - exitCode == 0 → pane_exit_pre_status (AC-8b: clean exit
 		//                     without writing the status sentinel).
 		// Both fail the same row's pre-status-sentinel guard — a TUI
@@ -550,7 +555,7 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 		// KILROY_STAGE_STATUS_PATH is NOT success, regardless of exit
 		// code.
 		subtype := "pane_exit_pre_status"
-		if exitCode > 0 {
+		if exitCode != 0 {
 			subtype = "pane_exit_nonzero"
 		}
 		failureReason := fmt.Sprintf("pane process exited with code %d before status sentinel (tool %q)", exitCode, toolName)
@@ -804,7 +809,13 @@ func classifyWaitResult(wait waitForStatusFileResult, overallTimeout time.Durati
 		}
 		out.EmitMechanism = false
 	case wait.PanePostPasteDead:
-		if wait.PanePostPasteExitCode > 0 {
+		// Treat any non-zero exit code (including the -1 sentinel
+		// returned by tmux.PaneExitStatus when #{pane_dead_status} is
+		// unreadable due to a pane-death/display-message race) as
+		// pane_exit_nonzero. Classifying -1 as pane_exit_pre_status
+		// would silently downgrade a real crash to a benign-looking
+		// clean-exit subtype.
+		if wait.PanePostPasteExitCode != 0 {
 			out.Subtype = "pane_exit_nonzero"
 		} else {
 			out.Subtype = "pane_exit_pre_status"
