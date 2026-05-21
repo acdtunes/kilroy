@@ -160,6 +160,16 @@ func TestBuildSessionName_AC5b_Properties(t *testing.T) {
 	}
 }
 
+// TestResolveEffectivePromptMode_AC19b_AllEmpty asserts rung 4 of the PromptMode
+// resolution ladder (ADR-0005 R4): when env, node attribute, and template default
+// are all empty, the effective mode falls back to "arg" as a safety default.
+func TestResolveEffectivePromptMode_AC19b_AllEmpty(t *testing.T) {
+	got := resolveEffectivePromptMode("", "", "")
+	if got != "arg" {
+		t.Fatalf("resolveEffectivePromptMode(\"\", \"\", \"\") = %q, want %q", got, "arg")
+	}
+}
+
 func TestTmuxAgentHandler_FakeAgent_SuccessfulExecution(t *testing.T) {
 	scriptDir := t.TempDir()
 	script := writeFakeAgent(t, scriptDir, "FAKE_AGENT_OUTPUT_OK", 0)

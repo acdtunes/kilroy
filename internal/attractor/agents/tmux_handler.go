@@ -322,6 +322,29 @@ func (h *TmuxAgentHandler) handleStartupDialog(session string, dialog templates.
 	}
 }
 
+// resolveEffectivePromptMode returns the effective PromptMode for an agent
+// invocation given the three signals from the resolution ladder (ADR-0005 R4):
+//
+//  1. envValue   — value of KILROY_ANTHROPIC_PROMPT_MODE env var (highest precedence)
+//  2. nodeAttr   — value of node attribute "prompt_mode" (DOT-level override)
+//  3. tmplMode   — template's default PromptMode
+//  4. zero value — falls back to "arg" as a safety default
+//
+// Pure function: no IO, no globals. Callers resolve env and node attribute
+// before invoking. Returns one of: "arg" or "tmux_paste".
+func resolveEffectivePromptMode(envValue, nodeAttr, tmplMode string) string {
+	if envValue != "" {
+		return envValue
+	}
+	if nodeAttr != "" {
+		return nodeAttr
+	}
+	if tmplMode != "" {
+		return tmplMode
+	}
+	return "arg"
+}
+
 // resolveToolName determines which CLI tool to use for a node.
 func resolveToolName(node *model.Node) string {
 	// Check explicit node attribute first.
