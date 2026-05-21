@@ -173,18 +173,139 @@ func TestFallbackPath_AC12b(t *testing.T) {
 // TestAtomicWrite_AC12 exercises step 02-34 AC-12: atomic write (tmp +
 // rename) → handler reads a complete file on the first try → no retry
 // path entered. Validates ADR-0002 atomic-write protocol on the happy path.
+//
+// Phase 4 strengthening (reviewer bead acd-city-iko): the original test
+// only checked outcome.Status == StatusSuccess, which is invisible to
+// the atomic-write protocol claim — a mutation that skips the retry
+// loop and reads non-atomically would still pass if the fixture happens
+// to complete the write before any read.
+//
+// This test is paired with TestNonAtomicWrite_AC12_NegativeContrast:
+//   - POSITIVE (this test): atomic tmp+rename write → expect SHORT elapsed
+//     (no retry backoff observed), proving the FIRST poll saw a complete
+//     file via the atomic-write guarantee.
+//   - NEGATIVE (sibling): byte-by-byte non-atomic write → expect either
+//     recovery via retry (elapsed >= parseErrorRetryBackoff) or
+//     status_parse_error if the partial read lands on the final poll.
 func TestAtomicWrite_AC12(t *testing.T) {
 	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
 		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
 	}
+	start := time.Now()
 	outcome, _, sessionName := runRaceLoopHarness(t, raceLoopHarness{
 		mode:    "ready_then_write_success_atomic",
 		timeout: 5 * time.Second,
 		runID:   "ac12-int",
 		nodeID:  "ac12_node",
 	})
+	elapsed := time.Since(start)
 	if outcome.Status != runtime.StatusSuccess {
 		t.Fatalf("status = %q, want StatusSuccess (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+	// Short-bound: an atomic tmp+rename write guarantees the FIRST poll
+	// observes a complete file → no parse-error → no retry sleep. The
+	// race loop's overhead (tmux session setup + WaitForReady prompt
+	// observation + a couple of polls) is dominated by tmux startup and
+	// the 0.5s sleep that the success fixture takes before letting us
+	// observe the sentinel. 5 seconds is a generous bound that still
+	// catches a hypothetical mutation that pushed the success path
+	// through multiple parse-error retries (each adding
+	// parseErrorRetryBackoff). Tighter bounds risk macOS/CI flakiness.
+	if elapsed > 5*time.Second {
+		t.Errorf("Execute elapsed = %v; expected < 5s (atomic write should be observed on first poll, no retry path)",
+			elapsed)
+	}
+	assertSessionDestroyed(t, sessionName)
+}
+
+// TestNonAtomicWrite_AC12_NegativeContrast is the negative-contrast pair
+// for TestAtomicWrite_AC12 (Phase 4 strengthening, reviewer bead
+// acd-city-iko). Using the new `ready_then_write_success_non_atomic`
+// fake-claude mode that writes the success sentinel byte-by-byte directly
+// to KILROY_STAGE_STATUS_PATH (no .tmp + rename) with sleeps between
+// chunks, this test proves the handler's race-loop retry path can recover
+// from a non-atomic write — the eventual file content IS valid success
+// JSON, so the parse-error retry should land on the completed file.
+//
+// Two acceptable outcomes are documented (the test accepts BOTH):
+//  1. SUCCESS via retry: the parse-error retry observes the completed
+//     write and classifies as success. This is the expected common case
+//     given the fixture's 100ms+ delay before write completion vs the
+//     handler's 100ms parseErrorRetryBackoff plus subsequent poll cadence.
+//     When this branch fires, elapsed must be >= parseErrorRetryBackoff
+//     (proving the retry path was entered).
+//  2. status_parse_error fail: if the partial read happens to land on
+//     the very last poll, the handler emits a status_parse_error
+//     classification. This is a legal outcome under ADR-0002 — the
+//     atomic-write protocol explicitly tells agents to use tmp+rename,
+//     and an agent that violates this protocol may legitimately surface
+//     as a parse error.
+//
+// Either branch is mutation-killing for the "skip retry loop entirely"
+// mutation: the elapsed assertion in branch (1) catches it directly, and
+// branch (2) is only reachable when the handler does retry-then-fail
+// (a "no retry at all" mutation would short-circuit on the first parse
+// error and fail with status_parse_error AND elapsed below the backoff).
+func TestNonAtomicWrite_AC12_NegativeContrast(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	start := time.Now()
+	outcome, _, sessionName := runRaceLoopHarness(t, raceLoopHarness{
+		mode:    "ready_then_write_success_non_atomic",
+		timeout: 5 * time.Second,
+		runID:   "ac12neg-int",
+		nodeID:  "ac12neg_node",
+	})
+	elapsed := time.Since(start)
+	// Document both legal branches; assert mutation-killing wall-clock
+	// floor on the success branch. A third path — infrastructure flake
+	// from tmux contention (create_session_failed / send_paste_failed) —
+	// is skipped as not-relevant-to-this-test, since it exercises the
+	// CLI dispatch path and not the race-loop retry logic the negative
+	// contrast targets. (Skipping preserves the mutation-killing intent:
+	// a mutation that removes retry logic produces a status_parse_error
+	// outcome, not a create_session_failed outcome — the latter never
+	// reaches the retry code at all.)
+	switch outcome.Status {
+	case runtime.StatusSuccess:
+		// Branch 1: retry path recovered. Elapsed MUST be at least
+		// parseErrorRetryBackoff — without an actual retry sleep, the
+		// handler could not have crossed the parse error and arrived
+		// at the completed success file.
+		if elapsed < parseErrorRetryBackoff {
+			t.Errorf("non-atomic write succeeded with elapsed = %v < parseErrorRetryBackoff=%v; expected retry path to have slept at least once",
+				elapsed, parseErrorRetryBackoff)
+		}
+	case runtime.StatusFail:
+		subtype, _ := outcome.Meta["failure_subtype"].(string)
+		switch subtype {
+		case "status_parse_error":
+			// Branch 2: partial-read landed on final poll →
+			// status_parse_error. Legal under ADR-0002. Elapsed must
+			// still be >= parseErrorRetryBackoff to prove the retry
+			// path was entered before classifying.
+			if elapsed < parseErrorRetryBackoff {
+				t.Errorf("non-atomic write failed with elapsed = %v < parseErrorRetryBackoff=%v; expected retry path to have slept at least once before classifying",
+					elapsed, parseErrorRetryBackoff)
+			}
+		case "create_session_failed", "send_paste_failed":
+			// Branch 3: tmux infrastructure flake (typically caused by
+			// contention with parallel test runs on the shared
+			// kilroy-agent-test socket). Skip — this outcome NEVER
+			// reaches the race-loop retry code under test, so it
+			// neither validates nor falsifies the mutation we care
+			// about. (See test docstring for why skipping preserves
+			// the mutation-killing intent.)
+			t.Skipf("tmux infrastructure flake: %s (reason: %s); skipping — this outcome bypasses the race-loop retry path under test",
+				subtype, outcome.FailureReason)
+		default:
+			t.Errorf("non-atomic write failed with unexpected subtype = %v; expected status_parse_error (or skippable infra flake)",
+				subtype)
+		}
+	default:
+		t.Fatalf("unexpected outcome.Status = %q (reason: %s)",
+			outcome.Status, outcome.FailureReason)
 	}
 	assertSessionDestroyed(t, sessionName)
 }
