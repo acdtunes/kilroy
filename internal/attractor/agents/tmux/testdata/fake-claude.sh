@@ -312,6 +312,32 @@ case "$mode" in
     fi
     while true; do sleep 1; done ;;
 
+  ready_then_write_success_writes_hello)
+    # AC-1a walking skeleton — prints PromptPrefix so WaitForReady passes,
+    # writes a marker file (hello.txt) into the worktree (the tmux session's
+    # working directory, which equals the dir containing KILROY_STAGE_STATUS_PATH),
+    # then writes a success sentinel atomically and idles. This is the
+    # minimal happy-path proof for the end-to-end kilroy→tmux_paste→claude
+    # walking skeleton (step 01-01).
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b\n' "${promptPrefix}" > /dev/tty
+    # Write hello.txt into the worktree. The tmux session's working dir
+    # equals WorktreeDir (tmux new-session -c <worktree>), and
+    # KILROY_STAGE_STATUS_PATH resolves to <worktree>/status.json, so the
+    # worktree dir is dirname of the status path. Prefer the status-path
+    # parent (explicit, portable across PATH/PWD changes) and fall back to
+    # PWD if the env var is absent (independently runnable per script header).
+    helloDir="."
+    if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+      helloDir="$(dirname "${KILROY_STAGE_STATUS_PATH}")"
+    fi
+    printf '%s\n' 'hello from fake-claude (AC-1a walking skeleton)' > "${helloDir}/hello.txt"
+    if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+      printf '%s' '{"status":"success"}' > "${KILROY_STAGE_STATUS_PATH}.tmp"
+      mv "${KILROY_STAGE_STATUS_PATH}.tmp" "${KILROY_STAGE_STATUS_PATH}"
+    fi
+    while true; do sleep 1; done ;;
+
   ready_then_write_success_to_fallback_path)
     # AC-12b fallback path success — write success status to
     # KILROY_STAGE_STATUS_FALLBACK_PATH only (primary stays absent). Handler
