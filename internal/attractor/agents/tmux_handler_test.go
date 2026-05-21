@@ -2406,14 +2406,14 @@ func TestBrokenAuth_AC22_ReadyTimeout(t *testing.T) {
 }
 
 // TestREPLReadyProbe_AC15_Positive — paired integration for ADR-0005 R6 positive case.
-// SKIPPED pending full tmux_paste branch wiring (steps 02-21+ WaitForReady +
-// SendInputBracketed + status-file race). When upstream lands, remove t.Skip
-// and this test should pass unchanged.
+// Un-skipped at step 02-37b: production wiring (ProbeREPLReadiness call site
+// in tmux_handler.go Execute) and fixture termination (fake-claude.sh
+// ready_then_echo_correct self-termination on bracketed-paste END marker)
+// landed together.
 func TestREPLReadyProbe_AC15_Positive(t *testing.T) {
 	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
 		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
 	}
-	t.Skip("blocked on steps 02-21+ (WaitForReady + SendInputBracketed + status-file race in tmux_paste branch); the probe call site does not exist yet")
 
 	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
 	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
@@ -2432,11 +2432,22 @@ func TestREPLReadyProbe_AC15_Positive(t *testing.T) {
 	origPath := os.Getenv("PATH")
 	t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+origPath)
 
+	// Registry-default Claude (PromptMode="tmux_paste") with EnableReadyProbe
+	// flipped on. Point Binary at the absolute fake script path so the
+	// handler's BuildCommand emits an absolute path and the shell has no
+	// PATH resolution to do — matches the AC-19c paired-integration pattern
+	// (PATH-prepend alone is not sufficient on hosts with a real `claude`
+	// binary on PATH because tmux replays the server-start environment).
 	reg := templates.DefaultRegistry()
 	claudeTmpl := templates.Claude()
+	claudeTmpl.Binary = dst
 	claudeTmpl.EnableReadyProbe = true
 	reg.Register(claudeTmpl)
 
+	// Kill any pre-existing tmux server on this socket so the new server
+	// inherits THIS test's PATH / env. Symmetric with AC-7/AC-22 cleanup
+	// discipline.
+	_ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
 	mgr := tmux.NewManager(testSocket)
 	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
 
@@ -2513,15 +2524,13 @@ func TestREPLReadyProbe_AC15_Positive(t *testing.T) {
 //     the run's NDJSON progress stream — the same file AC-7 inspects.)
 //  6. The tmux session for this run is destroyed (no leaks).
 //
-// SKIPPED pending full tmux_paste branch wiring (steps 02-21+ WaitForReady +
-// SendInputBracketed + the ProbeREPLReadiness call site in Execute). When
-// upstream lands, remove t.Skip and this test should pass unchanged. Mirrors
-// the SKIP pattern of AC-15 (step 02-38).
+// Un-skipped at step 02-37b together with AC-15: the ProbeREPLReadiness call
+// site now exists in tmux_handler.go Execute and the negative-path divergence
+// is observable end-to-end.
 func TestREPLReadyProbe_AC16_Negative(t *testing.T) {
 	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
 		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
 	}
-	t.Skip("blocked on steps 02-21+ (WaitForReady + ProbeREPLReadiness call site in tmux_paste branch); the probe is not yet invoked from Execute")
 
 	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
 	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
@@ -2542,12 +2551,18 @@ func TestREPLReadyProbe_AC16_Negative(t *testing.T) {
 	t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+origPath)
 
 	// Registry-default Claude (PromptMode="tmux_paste") with EnableReadyProbe
-	// flipped on — the override that takes the R6 probe dispatch arm.
+	// flipped on — the override that takes the R6 probe dispatch arm. Point
+	// Binary at the absolute fake script path (AC-19c pattern) to defeat the
+	// real `claude` binary that may be installed on the host.
 	reg := templates.DefaultRegistry()
 	claudeTmpl := templates.Claude()
+	claudeTmpl.Binary = dst
 	claudeTmpl.EnableReadyProbe = true
 	reg.Register(claudeTmpl)
 
+	// Kill any pre-existing tmux server on this socket so the new server
+	// inherits THIS test's PATH / env. Symmetric with AC-7/AC-22 cleanup.
+	_ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
 	mgr := tmux.NewManager(testSocket)
 	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
 
