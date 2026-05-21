@@ -631,9 +631,15 @@ func TestWalkingSkeleton_AC5d_SlingTwiceSameNode(t *testing.T) {
 
 	// Install fake-claude binary on disk; both runs share it (PATH-level
 	// resource — per-run isolation comes from env + worktree, NOT binary).
+	// Mode `ready_then_write_success_with_run_id` writes hello.txt whose
+	// content carries the active KILROY_RUN_ID env var — letting the test
+	// witness DISTINCT runs (Witness #4 falsifiability strengthening per
+	// Phase 4 review feedback: each run uses its own t.TempDir() worktree,
+	// so marker-file existence alone could not falsify a "second run
+	// no-ops" bug; the RUN_ID stamp inside the file content does).
 	scriptDir := t.TempDir()
 	fakeScriptPath := writeFakeClaudeFixture(t, scriptDir)
-	t.Setenv("ACD_SLING_FAKE_CLAUDE_MODE", "ready_then_write_success_writes_hello")
+	t.Setenv("ACD_SLING_FAKE_CLAUDE_MODE", "ready_then_write_success_with_run_id")
 
 	// Override claude template once; both runs share the registry.
 	reg := templates.DefaultRegistry()
@@ -740,18 +746,42 @@ func TestWalkingSkeleton_AC5d_SlingTwiceSameNode(t *testing.T) {
 		}
 	}
 
-	// Witness #4: both hello.txt markers exist (second run actually
-	// re-executed the agent — not a no-op short-circuit).
+	// Witness #4: both hello.txt markers exist AND each carries its run's
+	// KILROY_RUN_ID stamp inside the file content. Comparing the stamps
+	// across the two runs is the FALSIFIABLE witness that the second run
+	// actually re-executed the agent — not a no-op short-circuit. A bug
+	// where the second invocation skipped Execute would leave the second
+	// worktree's hello.txt missing (caught by ReadFile) OR (if the bug
+	// somehow copied the first file) the stamps would be IDENTICAL (caught
+	// by the inequality check below).
+	helloStamps := make([]string, len(specs))
 	for i, spec := range specs {
 		helloPath := filepath.Join(spec.worktreeDir, "hello.txt")
 		helloBytes, err := os.ReadFile(helloPath)
 		if err != nil {
 			t.Fatalf("run %d (runID=%s): read hello.txt at %s: %v", i, spec.runID, helloPath, err)
 		}
-		if !strings.Contains(string(helloBytes), "hello from fake-claude") {
+		helloContent := string(helloBytes)
+		if !strings.Contains(helloContent, "hello from fake-claude") {
 			t.Errorf("run %d (runID=%s): hello.txt content = %q, want to contain 'hello from fake-claude'",
-				i, spec.runID, string(helloBytes))
+				i, spec.runID, helloContent)
 		}
+		// Each hello.txt MUST carry its own run's KILROY_RUN_ID stamp.
+		// The fixture writes "KILROY_RUN_ID=<value>" into the file body.
+		wantStamp := fmt.Sprintf("KILROY_RUN_ID=%s", spec.runID)
+		if !strings.Contains(helloContent, wantStamp) {
+			t.Errorf("run %d (runID=%s): hello.txt content = %q, want to contain %q",
+				i, spec.runID, helloContent, wantStamp)
+		}
+		helloStamps[i] = helloContent
+	}
+	// THE central falsifiable witness: the two hello.txt contents MUST
+	// differ in their KILROY_RUN_ID stamp. Identical content across runs
+	// would mean the second Execute re-used the first run's environment or
+	// short-circuited entirely.
+	if helloStamps[0] == helloStamps[1] {
+		t.Errorf("hello.txt content identical across runs (%q) — second Execute did not produce a distinct run; spec[0].runID=%q spec[1].runID=%q",
+			helloStamps[0], specs[0].runID, specs[1].runID)
 	}
 
 	// Witness #5: neither session leaks.

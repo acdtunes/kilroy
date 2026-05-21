@@ -380,6 +380,57 @@ case "$mode" in
     fi
     while true; do sleep 1; done ;;
 
+  ready_then_write_success_with_run_id)
+    # AC-5d distinct-run witness (Phase 4 test-strengthening) — prints
+    # PromptPrefix so WaitForReady passes, writes hello.txt into the worktree
+    # whose CONTENT includes the KILROY_RUN_ID env var, then writes a success
+    # sentinel atomically and idles. Two sequential invocations with distinct
+    # KILROY_RUN_ID values produce two hello.txt files with DIFFERENT
+    # KILROY_RUN_ID stamps — the falsifiable witness that the second run
+    # actually re-executed (was not a cached/no-op short-circuit). Without
+    # this stamp, marker-file existence alone cannot prove distinct runs
+    # because each run uses its own t.TempDir().
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b\n' "${promptPrefix}" > /dev/tty
+    helloDir="."
+    if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+      helloDir="$(dirname "${KILROY_STAGE_STATUS_PATH}")"
+    fi
+    runIDStamp="${KILROY_RUN_ID:-unknown_run}"
+    printf 'hello from fake-claude (AC-5d) KILROY_RUN_ID=%s\n' "${runIDStamp}" > "${helloDir}/hello.txt"
+    if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+      printf '%s' '{"status":"success"}' > "${KILROY_STAGE_STATUS_PATH}.tmp"
+      mv "${KILROY_STAGE_STATUS_PATH}.tmp" "${KILROY_STAGE_STATUS_PATH}"
+    fi
+    while true; do sleep 1; done ;;
+
+  ready_then_write_success_non_atomic)
+    # AC-12 non-atomic-write negative contrast (Phase 4 test-strengthening) —
+    # prints PromptPrefix, writes the success sentinel NON-ATOMICALLY (direct
+    # write to KILROY_STAGE_STATUS_PATH, no .tmp + rename) with sleeps
+    # between bytes — increasing the chance the handler reads a partial
+    # file. The handler's race loop must either (a) recover via the
+    # parse-error retry path once the write completes, or (b) classify as
+    # status_parse_error if the partial read lands on the very last poll.
+    # The eventual file content IS valid success JSON, so the retry path
+    # should succeed in nearly all cases. The sleeps are tuned to make the
+    # window observable without flakiness.
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b\n' "${promptPrefix}" > /dev/tty
+    if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+      # Write byte-by-byte directly to the final path (no tmp + rename).
+      # Insert sleeps between chunks so a concurrent reader has a real
+      # chance to see a partial file. Total write time ~250ms across 3
+      # chunks; the race loop's parse-error retry backoff is 100ms, so the
+      # retry catches the completed file in expectation.
+      printf '%s' '{"sta' > "${KILROY_STAGE_STATUS_PATH}"
+      sleep 0.08
+      printf '%s' 'tus":"suc' >> "${KILROY_STAGE_STATUS_PATH}"
+      sleep 0.08
+      printf '%s' 'cess"}' >> "${KILROY_STAGE_STATUS_PATH}"
+    fi
+    while true; do sleep 1; done ;;
+
   ready_then_write_success_writes_marker)
     # AC-5 two concurrent slings (step 01-02) — per-node marker proof.
     # Prints PromptPrefix so WaitForReady passes, writes a marker file named
