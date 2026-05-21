@@ -196,6 +196,20 @@ func TestResolveEffectivePromptMode_AC18_NodeAttrWins(t *testing.T) {
 	}
 }
 
+// TestResolveEffectivePromptMode_AC17_EnvWins asserts rung 1 of the
+// PromptMode resolution ladder (ADR-0005 R4): when KILROY_ANTHROPIC_PROMPT_MODE
+// is set (envValue="arg"), the operator override wins over every other signal —
+// the node attribute "prompt_mode" and the template's PromptMode default. This
+// pins the first (highest-precedence) rung so an operator can globally force
+// arg-mode (or tmux_paste) across all runs without touching DOTs or templates,
+// which is essential for production-incident overrides and A/B comparisons.
+func TestResolveEffectivePromptMode_AC17_EnvWins(t *testing.T) {
+	got := resolveEffectivePromptMode("arg", "tmux_paste", "tmux_paste")
+	if got != "arg" {
+		t.Fatalf("resolveEffectivePromptMode(\"arg\", \"tmux_paste\", \"tmux_paste\") = %q, want %q", got, "arg")
+	}
+}
+
 // writeFakeClaudeEchoArgvThenReady creates a bash script that simulates the
 // fake-claude `echo_argv_then_ready` mode used by AC-14a-int: echoes argv
 // (prefixed with [claude]) to stdout, prints the prompt prefix, writes a
