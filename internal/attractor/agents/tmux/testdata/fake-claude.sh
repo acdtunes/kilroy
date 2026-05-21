@@ -211,6 +211,20 @@ case "$mode" in
     printf '%b\n' "${promptPrefix}" > /dev/tty
     while true; do sleep 1; done ;;
 
+  ready_then_busy_forever)
+    # AC-11 overall_timeout — prints PromptPrefix briefly to clear WaitForReady,
+    # then emits a busy indicator ('esc to interrupt') every 200ms so
+    # WaitForIdle's busy-indicator detector keeps resetting the consecutive-idle
+    # counter and the idle signal never latches. The handler's race loop must
+    # let the overall deadline fire and classify as transient_infra /
+    # overall_timeout per ADR-0004 (architecture-design.md §5.1 condition D).
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b\n' "${promptPrefix}" > /dev/tty
+    while true; do
+      printf 'esc to interrupt\n' > /dev/tty
+      sleep 0.2
+    done ;;
+
   *)
     printf 'fake-claude: unknown mode=%s\n' "$mode" >&2
     exit 99 ;;

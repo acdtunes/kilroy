@@ -131,6 +131,49 @@ func assertSessionDestroyed(t *testing.T, sessionName string) {
 	}
 }
 
+// TestOverallTimeout_AC11 exercises step 02-26 AC-11: when the agent stays
+// busy (busy indicator on every poll → idle detector cannot latch) and the
+// overall handler deadline fires while the pane is still alive, the race
+// loop MUST classify as transient_infra / overall_timeout (ADR-0004
+// condition D). This validates the overall-timeout arm of the race loop
+// added in step 02-25.
+func TestOverallTimeout_AC11(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	start := time.Now()
+	outcome, events, sessionName := runRaceLoopHarness(t, raceLoopHarness{
+		mode:    "ready_then_busy_forever",
+		timeout: 2 * time.Second,
+		runID:   "ac11-int",
+		nodeID:  "ac11_node",
+	})
+	elapsed := time.Since(start)
+	if outcome.Status != runtime.StatusFail {
+		t.Fatalf("status = %q, want StatusFail (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+	if got, want := outcome.Meta["failure_class"], "transient_infra"; got != want {
+		t.Errorf("Meta[failure_class] = %v, want %q", got, want)
+	}
+	if got, want := outcome.Meta["failure_subtype"], "overall_timeout"; got != want {
+		t.Errorf("Meta[failure_subtype] = %v, want %q", got, want)
+	}
+	if elapsed > 15*time.Second {
+		t.Errorf("Execute elapsed = %v; expected close to timeout=2s", elapsed)
+	}
+	var found bool
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "overall_timeout" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("progress.ndjson missing {event:tmux_paste_failure, subtype:overall_timeout}; got %d events", len(events))
+	}
+	assertSessionDestroyed(t, sessionName)
+}
+
 // TestSentinelMissing_AC9_IdleNoSentinel exercises step 02-25 AC-9: when the
 // agent prints PromptPrefix and idles forever without writing the status
 // sentinel, the handler's waitForStatusFile race loop MUST detect idle
