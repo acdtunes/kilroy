@@ -2323,3 +2323,159 @@ func TestREPLReadyProbe_AC16_Negative(t *testing.T) {
 		}
 	}
 }
+
+// Scenario (AC-8): given a real tmux server, a fake claude on PATH running the
+// `ready_then_exit_nonzero` mode (prints '❯' then exits 7), the registry's
+// default claude template (PromptPrefix='❯', PromptMode='tmux_paste'), and the
+// post-WaitForReady pane-health check landed in this step, invoking
+// TmuxAgentHandler.Execute MUST produce an Outcome carrying the deterministic
+// failure-class contract:
+//
+//  1. Outcome.Status == StatusFail
+//  2. Meta["failure_class"] == "deterministic"
+//  3. Meta["failure_subtype"] == "pane_exit_nonzero"
+//  4. Meta["exit_code"] == 7 (the canary code emitted by the fake)
+//  5. progress.ndjson contains {"event":"tmux_paste_failure",
+//     "subtype":"pane_exit_nonzero", ...} (ADR-0005 R8 telemetry)
+//  6. No tmux session with this run's name exists on the test socket
+//     (handler MUST DestroySession on the pane-exit path — no leaks)
+//
+// Production justification: a crashing TUI without sentinel honor is a
+// deterministic operator-visible failure (broken provider auth, bad CLI flag,
+// missing config). Mis-classifying it as transient_infra would cause the
+// engine to retry indefinitely against a permanently-broken provider.
+func TestPaneExitNonZero_AC8_Deterministic(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+
+	// Rung 1 of the PromptMode ladder must not win: ensure the per-provider env
+	// var is unset so the template default (rung 3 = "tmux_paste") decides.
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	// Install the ready-then-exit-nonzero fake claude. PATH-prepend is NOT
+	// sufficient on hosts where the real `claude` binary is already installed
+	// (e.g. macOS ~/.local/bin/claude) — the tmux pane spawns a login shell
+	// which re-evaluates PATH via the user's shell rc and discards tmux's
+	// session env override, letting the real claude win. Instead, point the
+	// template's Binary at the ABSOLUTE PATH of the fake so the handler's
+	// BuildCommand emits `/abs/path/to/fake-claude.sh ...` and the shell has
+	// no PATH resolution to do. The ACD_SLING_FAKE_CLAUDE_MODE env var still
+	// selects the mode and is propagated via tmux's session environment.
+	scriptDir := t.TempDir()
+	fakeScriptPath := writeFakeClaudeReadyThenExitNonZero(t, scriptDir)
+	t.Setenv("ACD_SLING_FAKE_CLAUDE_MODE", "ready_then_exit_nonzero")
+
+	// Use the registry's default Claude template (PromptPrefix='❯',
+	// PromptMode='tmux_paste') but point Binary at the absolute fake script
+	// path. Registry.Get returns a copy of the stored Template, so mutating
+	// the returned pointer is a no-op — re-register an override.
+	reg := templates.DefaultRegistry()
+	claudeTmpl := reg.Get("claude")
+	if claudeTmpl == nil {
+		t.Fatalf("registry missing claude template")
+	}
+	claudeTmpl.Binary = fakeScriptPath
+	// Keep StartupTimeout default-ish but tight enough for fast tests.
+	claudeTmpl.StartupTimeout = 5 * time.Second
+	reg.Register(*claudeTmpl)
+
+	// Kill any pre-existing tmux server on this socket so the new server
+	// inherits THIS test's environment. Symmetric with other AC tests.
+	_ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	node := model.NewNode("ac8_int_node")
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt"] = "this prompt will not be honored — pane exits 7 before status"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	const runID = "ac8-int"
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			LogsRoot: logsRoot,
+			Options:  engine.RunOptions{RunID: runID},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	// Assertion 1: Status is fail.
+	if outcome.Status != runtime.StatusFail {
+		t.Fatalf("status = %q, want StatusFail (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+
+	// Assertions 2, 3 & 4: Meta carries the deterministic failure-class
+	// contract with the pane_exit_nonzero subtype and the actual exit_code.
+	if outcome.Meta == nil {
+		t.Fatalf("Meta == nil, want failure_class/failure_subtype/exit_code")
+	}
+	if got, want := outcome.Meta["failure_class"], "deterministic"; got != want {
+		t.Errorf("Meta[failure_class] = %v, want %q", got, want)
+	}
+	if got, want := outcome.Meta["failure_subtype"], "pane_exit_nonzero"; got != want {
+		t.Errorf("Meta[failure_subtype] = %v, want %q", got, want)
+	}
+	// exit_code may come back as int or as a JSON-decoded float64 depending on
+	// how the handler stores it; accept either by normalizing to int.
+	var gotExit int
+	switch v := outcome.Meta["exit_code"].(type) {
+	case int:
+		gotExit = v
+	case int64:
+		gotExit = int(v)
+	case float64:
+		gotExit = int(v)
+	default:
+		t.Errorf("Meta[exit_code] has unsupported type %T (value %v); want numeric", v, v)
+	}
+	if gotExit != 7 {
+		t.Errorf("Meta[exit_code] = %v, want %d", gotExit, 7)
+	}
+
+	// Assertion 5: progress.ndjson contains the R8 telemetry event.
+	events := readProgressEvents(t, logsRoot)
+	var foundTelemetry bool
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "pane_exit_nonzero" {
+			foundTelemetry = true
+			break
+		}
+	}
+	if !foundTelemetry {
+		t.Errorf("progress.ndjson did not contain {event:tmux_paste_failure, subtype:pane_exit_nonzero}; got %d events: %+v", len(events), events)
+	}
+
+	// Assertion 6: handler MUST destroy the tmux session it created. List
+	// sessions on the test socket and assert the expected session name is
+	// absent — a leaked dead-pane session would prevent the next test run
+	// from reusing the run/node id pair.
+	expectedSession := buildSessionName(runID, node.ID)
+	out, _ := exec.Command("tmux", "-u", "-L", testSocket, "list-sessions", "-F", "#{session_name}").CombinedOutput()
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(line) == expectedSession {
+			t.Errorf("tmux session %q exists after pane_exit_nonzero; expected handler to destroy session on pane-exit path", expectedSession)
+		}
+	}
+}

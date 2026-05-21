@@ -187,11 +187,60 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 				}, nil
 			}
 		}
-		// Readiness probe succeeded (primary OR secondary). The rest of the
-		// tmux_paste pipeline (SendInputBracketed, waitForStatusFile,
-		// cleanup) lands in steps 02-22+. Until those wire in, destroy the
-		// session we just created (no cleanup leak) and return a hard fail
-		// so we never silently succeed via an incomplete branch. The
+		// Readiness probe succeeded (primary OR secondary). Before proceeding
+		// to the rest of the tmux_paste pipeline (SendInputBracketed,
+		// waitForStatusFile, cleanup — steps 02-25+), watch briefly for a
+		// near-immediate pane crash. A common failure mode is a TUI that
+		// prints its prompt prefix (satisfying WaitForReady) then crashes
+		// within ~1s due to broken auth / bad flag / missing config. ADR-0004
+		// classifies this as deterministic / pane_exit_nonzero.
+		const (
+			paneExitGraceWindow = 1500 * time.Millisecond
+			paneExitPollCadence = 50 * time.Millisecond
+		)
+		paneExitDeadline := time.Now().Add(paneExitGraceWindow)
+		paneDead := false
+		for time.Now().Before(paneExitDeadline) {
+			if h.Tmux.CheckHealth(sessionName) == tmux.PaneDead {
+				paneDead = true
+				break
+			}
+			time.Sleep(paneExitPollCadence)
+		}
+		if paneDead {
+			exitCode := h.Tmux.PaneExitStatus(sessionName)
+			if exitCode > 0 {
+				failureReason := fmt.Sprintf("pane process exited with code %d before status sentinel (tool %q)", exitCode, toolName)
+				if exec != nil && exec.Engine != nil {
+					exec.Engine.AppendProgress(map[string]any{
+						"event":     "tmux_paste_failure",
+						"subtype":   "pane_exit_nonzero",
+						"node_id":   node.ID,
+						"tool":      toolName,
+						"session":   sessionName,
+						"exit_code": exitCode,
+					})
+				}
+				_ = h.Tmux.DestroySession(sessionName)
+				return runtime.Outcome{
+					Status:        runtime.StatusFail,
+					FailureReason: failureReason,
+					Meta: map[string]any{
+						"failure_class":   "deterministic",
+						"failure_subtype": "pane_exit_nonzero",
+						"exit_code":       exitCode,
+					},
+					ContextUpdates: map[string]any{
+						"failure_class": "deterministic",
+						"last_stage":    node.ID,
+					},
+				}, nil
+			}
+		}
+		// No pane-exit race observed. The rest of the tmux_paste pipeline
+		// (SendInputBracketed, waitForStatusFile, cleanup) lands in steps
+		// 02-25+. Until those wire in, destroy the session we just created
+		// (no cleanup leak) and return a hard fail. The
 		// `tmux_paste_post_ready_not_implemented` subtype is an internal
 		// marker not in the ADR-0004 table; it disappears as later steps
 		// land.

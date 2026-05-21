@@ -170,6 +170,14 @@ case "$mode" in
       sleep 0.1
     done ;;
 
+  ready_then_exit_nonzero)
+    # AC-8 pane_exit_nonzero (ADR-0004 row → deterministic).
+    # Prints PromptPrefix, holds briefly so WaitForReady catches it, then exits 7.
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b \n' "${promptPrefix}" > /dev/tty
+    sleep 0.5
+    exit 7 ;;
+
   emit_120_lines_then_prompt)
     # AC-23a B-SIG-6 — print 120 unique output lines, then PromptPrefix, then idle.
     # Tests WaitForIdle capture depth: with depth 10 the prompt scrolls off; depth >= 30 sees it.
