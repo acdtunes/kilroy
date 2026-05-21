@@ -40,6 +40,35 @@ case "$mode" in
     printf '[%s] %s\n' "$marker" "$*" > /dev/tty
     exit 0 ;;
 
+  ready_then_echo_correct)
+    # AC-15: stand-in for a real REPL that correctly interprets the R6 probe.
+    # Prints the PromptPrefix on its own line so WaitForReady can pass, then
+    # reads bytes one at a time: a Space byte is recorded on the line and any
+    # following BSpace (0x08) cancels (overwrites) the prior Space by
+    # rewriting the line with the standard "\b \b" ANSI dance. After the
+    # probe round-trip the script just echoes any further inter-paste bytes
+    # to the pane (so the test can observe the real prompt content arriving
+    # post-probe) and writes a status payload to KILROY_STAGE_STATUS_PATH on
+    # EOF / shutdown so the handler observes "success" downstream.
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf "${promptPrefix} " > /dev/tty
+    stty raw -echo 2>/dev/null || true
+    while IFS= read -rn1 -d '' byte; do
+      case "$byte" in
+        ' ')
+          printf ' ' > /dev/tty ;;
+        $'\x08'|$'\x7f')
+          printf '\b \b' > /dev/tty ;;
+        *)
+          printf '%s' "$byte" > /dev/tty ;;
+      esac
+    done
+    if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+      printf '%s' '{"status":"success"}' > "${KILROY_STAGE_STATUS_PATH}.tmp"
+      mv "${KILROY_STAGE_STATUS_PATH}.tmp" "${KILROY_STAGE_STATUS_PATH}"
+    fi
+    exit 0 ;;
+
   echo_argv_then_idle)
     # AC-3 backward-compat for WaitForIdle path — echo argv, print PromptPrefix,
     # then idle indefinitely until the handler destroys the tmux session. Used to

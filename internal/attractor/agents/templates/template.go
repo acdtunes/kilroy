@@ -22,6 +22,7 @@ type Template struct {
 	StartupTimeout  time.Duration   // max time to wait for initial readiness
 	LogLocator      LogLocator      // fallback: finds the CLI tool's conversation log after execution
 	PromptMode      string          // how the prompt is delivered: "" or "arg" (CLI arg), "tmux_paste" (pasted into interactive TUI)
+	EnableReadyProbe bool           // when true, after WaitForReady the handler runs the ADR-0005 R6 REPL-readiness probe (Space+BSpace round-trip) before sending the real prompt
 }
 
 // LogLocator finds and parses the conversation log written by a CLI tool.
