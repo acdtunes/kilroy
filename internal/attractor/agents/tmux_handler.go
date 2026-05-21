@@ -674,20 +674,11 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 	// reads, so this is safe.
 	_ = h.Tmux.SendKeys(sessionName, "C-d")
 	// Race loop (waitForStatusFile) — see ADDENDUM-handler-race-loop.md.
-	// Each iteration considers 5 mutually exclusive resolutions:
-	//   1. sentinel present + parses        → success / fail per payload
-	//   2. bd show <bead> reports closed    → success (no sentinel needed)
-	//   3. idle without sentinel            → deterministic / sentinel_missing
-	//   4. pane process exit                → pane_exit_{nonzero,pre_status}
-	//   5. overall deadline exceeded        → transient_infra / overall_timeout
-	// Plus: parse errors retry once after parseErrorRetryBackoff
-	// (ADR-0002 atomic-write retry policy); after retry still failing →
-	// status_parse_error. Tuning constants live at package scope.
+	// 5 mutually exclusive resolutions delegated to a dedicated helper.
 	overallTimeout := h.Timeout
 	if overallTimeout <= 0 || overallTimeout > sentinelMaxWait {
 		overallTimeout = sentinelMaxWait
 	}
-	sentinelDeadline := time.Now().Add(overallTimeout)
 	// Bead-id is the secondary completion signal per ADDENDUM condition 2.
 	// Pulled from exec.Engine.Options.Labels["bead"] when present; absent
 	// → secondary signal gracefully skipped.
@@ -697,110 +688,14 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 			beadID = strings.TrimSpace(labels["bead"])
 		}
 	}
-	var (
-		finalStatus           stageStatusReadOutcome
-		finalStatusSet        bool
-		panePostPasteDead     bool
-		panePostPasteExitCode int
-		idlePollCount         int
-		idleDetected          bool
-		parseErrorRetryDone   bool
-		beadCloseDetected     bool
-		deadlineExceeded      bool
-	)
-	// Configure prompt-prefix probe used for idle detection (condition 3).
-	// Idle = consecutive polls where the pane shows PromptPrefix and no
-	// busy indicators, and no sentinel has appeared. The probe is cheap
-	// (one capture-pane per poll) so we run it inline.
-	busyIndicators := tmpl.BusyIndicators
-	promptPrefix := tmpl.PromptPrefix
-	for time.Now().Before(sentinelDeadline) {
-		// Condition 1: read the sentinel.
-		readout := tryReadStageStatus(exec)
-		if readout.Present {
-			if readout.ParseError {
-				// AC-10 retry once after parseErrorRetryBackoff before classifying.
-				if !parseErrorRetryDone {
-					parseErrorRetryDone = true
-					time.Sleep(parseErrorRetryBackoff)
-					retry := tryReadStageStatus(exec)
-					if retry.Present && !retry.ParseError {
-						finalStatus = retry
-						finalStatusSet = true
-						break
-					}
-					// Still bad after retry — record and break with parse error.
-					finalStatus = retry
-					if !finalStatus.Present {
-						finalStatus = readout
-					}
-					finalStatusSet = true
-					break
-				}
-				// Already retried once; record and break.
-				finalStatus = readout
-				finalStatusSet = true
-				break
-			}
-			if readout.InvalidEnum {
-				// AC-10d invalid enum → treat as parse error, retry once.
-				if !parseErrorRetryDone {
-					parseErrorRetryDone = true
-					time.Sleep(parseErrorRetryBackoff)
-					retry := tryReadStageStatus(exec)
-					if retry.Present && !retry.ParseError && !retry.InvalidEnum {
-						finalStatus = retry
-						finalStatusSet = true
-						break
-					}
-				}
-				finalStatus = readout
-				finalStatusSet = true
-				break
-			}
-			finalStatus = readout
-			finalStatusSet = true
-			break
-		}
-		// Condition 2: bd-close secondary signal (graceful skip if no beadID).
-		if beadID != "" {
-			if status, ok := tryReadBeadStatus(beadID); ok && strings.EqualFold(status, "closed") {
-				beadCloseDetected = true
-				break
-			}
-		}
-		// Condition 4: pane process exit.
-		if h.Tmux.CheckHealth(sessionName) == tmux.PaneDead {
-			panePostPasteDead = true
-			panePostPasteExitCode = h.Tmux.PaneExitStatus(sessionName)
-			// Sentinel may have been written just before exit; final read.
-			retry := tryReadStageStatus(exec)
-			if retry.Present && !retry.ParseError && !retry.InvalidEnum {
-				finalStatus = retry
-				finalStatusSet = true
-			}
-			break
-		}
-		// Condition 3: idle detection (only if no sentinel yet). Pane
-		// shows PromptPrefix and no busy indicator for N consecutive
-		// polls → declare idle and break with sentinel_missing.
-		lines, _ := h.Tmux.CaptureLines(sessionName, 30)
-		if hasBusyIndicatorLines(lines, busyIndicators) {
-			idlePollCount = 0
-		} else if promptPrefix != "" && hasPromptPrefixLines(lines, promptPrefix) {
-			idlePollCount++
-			if idlePollCount >= idleConsecutivePollLimit {
-				idleDetected = true
-				break
-			}
-		} else {
-			idlePollCount = 0
-		}
-		time.Sleep(sentinelPollInterval)
-	}
-	if !finalStatusSet && !panePostPasteDead && !idleDetected && !beadCloseDetected {
-		deadlineExceeded = true
-	}
+	wait := h.waitForStatusFile(exec, sessionName, beadID, tmpl.BusyIndicators, tmpl.PromptPrefix, time.Now().Add(overallTimeout))
+	finalStatus := wait.FinalStatus
+	finalStatusSet := wait.FinalStatusSet
+	panePostPasteDead := wait.PanePostPasteDead
+	panePostPasteExitCode := wait.PanePostPasteExitCode
+	idleDetected := wait.IdleDetected
+	beadCloseDetected := wait.BeadCloseDetected
+	deadlineExceeded := wait.DeadlineExceeded
 	capturedOutput, _ := h.Tmux.CaptureOutput(sessionName, 0)
 	if stageDir != "" && strings.TrimSpace(capturedOutput) != "" {
 		_ = os.WriteFile(filepath.Join(stageDir, "response.md"), []byte(capturedOutput), 0o644)
@@ -941,6 +836,144 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 			"last_stage":    node.ID,
 		},
 	}, nil
+}
+
+// waitForStatusFileResult captures which of the 5 mutually-exclusive race
+// resolutions won inside waitForStatusFile, plus the data needed for the
+// caller's classification dispatch.
+//
+// Invariants:
+//   - At most one of {FinalStatusSet (sentinel), BeadCloseDetected,
+//     PanePostPasteDead, IdleDetected, DeadlineExceeded} is true on exit, with
+//     the exception that FinalStatusSet may be true alongside PanePostPasteDead
+//     when the sentinel was written just before the pane exited (final-read
+//     hand-off).
+//   - DeadlineExceeded is computed by the helper iff none of the four winning
+//     signals fired before the deadline.
+//   - PanePostPasteExitCode is meaningful only when PanePostPasteDead is true.
+type waitForStatusFileResult struct {
+	FinalStatus           stageStatusReadOutcome
+	FinalStatusSet        bool
+	PanePostPasteDead     bool
+	PanePostPasteExitCode int
+	IdleDetected          bool
+	BeadCloseDetected     bool
+	DeadlineExceeded      bool
+}
+
+// waitForStatusFile runs the 5-condition race loop documented in
+// ADDENDUM-handler-race-loop.md. Each iteration checks, in order:
+//
+//  1. sentinel present + parses        → success / fail per payload
+//  2. bd show <bead> reports closed    → success (no sentinel needed)
+//  4. pane process exit                → pane_exit_{nonzero,pre_status}
+//  3. idle without sentinel            → deterministic / sentinel_missing
+//  5. overall deadline exceeded        → transient_infra / overall_timeout
+//
+// (Conditions are numbered per the ADDENDUM; loop order is 1, 2, 4, 3, with
+// 5 handled by the for-loop predicate plus the post-loop fall-through. The
+// out-of-order check of 4 before 3 is intentional: pane-exit-now beats
+// pretend-idle-and-keep-waiting.)
+//
+// Parse errors retry once after parseErrorRetryBackoff (ADR-0002 atomic-write
+// retry policy); after retry still failing → status_parse_error.
+//
+// Extracted out of runTmuxPasteArm so the race-loop bookkeeping (8 state
+// variables, nested retry branches) lives behind a result-struct boundary
+// instead of leaking into the post-loop classification dispatch.
+func (h *TmuxAgentHandler) waitForStatusFile(exec *engine.Execution, sessionName, beadID string, busyIndicators []string, promptPrefix string, deadline time.Time) waitForStatusFileResult {
+	var (
+		out                 waitForStatusFileResult
+		idlePollCount       int
+		parseErrorRetryDone bool
+	)
+	for time.Now().Before(deadline) {
+		// Condition 1: read the sentinel.
+		readout := tryReadStageStatus(exec)
+		if readout.Present {
+			if readout.ParseError {
+				// AC-10 retry once after parseErrorRetryBackoff before classifying.
+				if !parseErrorRetryDone {
+					parseErrorRetryDone = true
+					time.Sleep(parseErrorRetryBackoff)
+					retry := tryReadStageStatus(exec)
+					if retry.Present && !retry.ParseError {
+						out.FinalStatus = retry
+						out.FinalStatusSet = true
+						return out
+					}
+					// Still bad after retry — record and break with parse error.
+					out.FinalStatus = retry
+					if !out.FinalStatus.Present {
+						out.FinalStatus = readout
+					}
+					out.FinalStatusSet = true
+					return out
+				}
+				// Already retried once; record and break.
+				out.FinalStatus = readout
+				out.FinalStatusSet = true
+				return out
+			}
+			if readout.InvalidEnum {
+				// AC-10d invalid enum → treat as parse error, retry once.
+				if !parseErrorRetryDone {
+					parseErrorRetryDone = true
+					time.Sleep(parseErrorRetryBackoff)
+					retry := tryReadStageStatus(exec)
+					if retry.Present && !retry.ParseError && !retry.InvalidEnum {
+						out.FinalStatus = retry
+						out.FinalStatusSet = true
+						return out
+					}
+				}
+				out.FinalStatus = readout
+				out.FinalStatusSet = true
+				return out
+			}
+			out.FinalStatus = readout
+			out.FinalStatusSet = true
+			return out
+		}
+		// Condition 2: bd-close secondary signal (graceful skip if no beadID).
+		if beadID != "" {
+			if status, ok := tryReadBeadStatus(beadID); ok && strings.EqualFold(status, "closed") {
+				out.BeadCloseDetected = true
+				return out
+			}
+		}
+		// Condition 4: pane process exit.
+		if h.Tmux.CheckHealth(sessionName) == tmux.PaneDead {
+			out.PanePostPasteDead = true
+			out.PanePostPasteExitCode = h.Tmux.PaneExitStatus(sessionName)
+			// Sentinel may have been written just before exit; final read.
+			retry := tryReadStageStatus(exec)
+			if retry.Present && !retry.ParseError && !retry.InvalidEnum {
+				out.FinalStatus = retry
+				out.FinalStatusSet = true
+			}
+			return out
+		}
+		// Condition 3: idle detection (only if no sentinel yet). Pane
+		// shows PromptPrefix and no busy indicator for N consecutive
+		// polls → declare idle and break with sentinel_missing.
+		lines, _ := h.Tmux.CaptureLines(sessionName, 30)
+		if hasBusyIndicatorLines(lines, busyIndicators) {
+			idlePollCount = 0
+		} else if promptPrefix != "" && hasPromptPrefixLines(lines, promptPrefix) {
+			idlePollCount++
+			if idlePollCount >= idleConsecutivePollLimit {
+				out.IdleDetected = true
+				return out
+			}
+		} else {
+			idlePollCount = 0
+		}
+		time.Sleep(sentinelPollInterval)
+	}
+	// Condition 5: deadline exceeded with no winning signal.
+	out.DeadlineExceeded = true
+	return out
 }
 
 // emitAgentLogEvents parses the agent's structured output and emits events to RunLog.
