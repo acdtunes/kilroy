@@ -27,6 +27,7 @@ type Template struct {
 	LogLocator      LogLocator      // fallback: finds the CLI tool's conversation log after execution
 	PromptMode      string          // how the prompt is delivered: "" or "arg" (CLI arg), "tmux_paste" (pasted into interactive TUI)
 	EnableReadyProbe bool           // when true, after WaitForReady the handler runs the ADR-0005 R6 REPL-readiness probe (Space+BSpace round-trip) before sending the real prompt
+	PostReadySettle  time.Duration  // sleep duration after WaitForReady (+ pane-exit grace + optional ready probe) before sending the prompt via bracketed paste. Defaults to 0 (no settle). Use when the TUI's prompt prefix appears on screen BEFORE its stdin handler is wired — observed in Claude Code 2.1+ where '❯' renders during the startup banner while the input pipeline is still bootstrapping; without a settle, bracketed paste arrives at a not-yet-listening stdin and is silently dropped, then the race loop classifies sentinel_missing.
 	UIVersion       string          // ADR-0005 R2: pinned UI version string compared against `Binary --version` output; mismatch emits a warning (not a hard fail) so operators get early signal of UI drift
 }
 

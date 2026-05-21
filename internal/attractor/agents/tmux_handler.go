@@ -641,6 +641,16 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 			}, nil
 		}
 	}
+	// Some TUIs render the prompt prefix BEFORE their stdin handler is wired
+	// (observed in Claude Code 2.1+ where '❯' appears as part of the startup
+	// banner). Without a settle, bracketed paste arrives at a not-yet-
+	// listening process and is silently dropped — the race loop then sees
+	// only the prompt prefix and classifies sentinel_missing within ~800ms.
+	// Templates that need this opt in via PostReadySettle; default is 0
+	// (no settle), so codex/gemini/opencode pay no latency.
+	if tmpl.PostReadySettle > 0 {
+		time.Sleep(tmpl.PostReadySettle)
+	}
 	// Send the prompt via bracketed paste (ADR-0005 R5) and wait for the
 	// agent to write the status sentinel.
 	prompt := buildAgentPrompt(node, workDir)

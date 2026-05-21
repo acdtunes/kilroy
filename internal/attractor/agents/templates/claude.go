@@ -43,6 +43,14 @@ func Claude() Template {
 		StartupDialogs:   nil,
 		StartupTimeout:   15 * time.Second,
 		PromptMode:       "tmux_paste",
+		// Claude Code 2.1+ renders '❯' as part of the startup banner before
+		// its stdin handler is wired. Without this settle, bracketed paste
+		// arrives at a not-yet-listening process and is silently dropped —
+		// the race loop then sees an empty pane with the prompt prefix and
+		// classifies sentinel_missing within 800ms. Settle empirically
+		// chosen against Claude Code v2.1.146; revisit if a major UI revision
+		// changes the boot sequence. See acd-city-8kt smoke-test diagnosis.
+		PostReadySettle: 2500 * time.Millisecond,
 	}
 }
 
