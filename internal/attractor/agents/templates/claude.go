@@ -37,7 +37,20 @@ func Claude() Template {
 		},
 		StructuredOutput: true,
 		PromptPrefix:     "❯",
-		BusyIndicators:   []string{"esc to interrupt"},
+		// Claude Code 2.1+ shows thinking-state labels ("Booping…",
+		// "Crafting…", etc.) for several seconds before the canonical
+		// "esc to interrupt" interrupt hint becomes visible. Listing them
+		// keeps the race-loop idle detector from misclassifying that
+		// window as idleness.
+		BusyIndicators: []string{
+			"esc to interrupt",
+			"Booping",
+			"Crafting",
+			"Thinking",
+			"Cogitating",
+			"Pondering",
+			"Working",
+		},
 		ProcessNames:     []string{"claude", "node"},
 		ExitsOnComplete:  true,
 		StartupDialogs:   nil,

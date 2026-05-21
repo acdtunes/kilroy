@@ -58,12 +58,18 @@ const (
 	// acd-city-8kt for the smoke-test diagnosis.
 	// sentinelPollInterval cadences the 5-condition race loop;
 	// parseErrorRetryBackoff is the ADR-0002 atomic-write retry window;
-	// idleConsecutivePollLimit is condition 3's idle threshold
-	// (~800ms of prompt-prefix-only polls → sentinel_missing).
+	// idleConsecutivePollLimit is condition 3's idle threshold. The poll
+	// only counts as idle when the pane content signature is UNCHANGED
+	// since the previous poll AND no busy indicator is visible AND the
+	// prompt prefix is visible. Real claude can take seconds to start
+	// showing a busy indicator after receiving a paste; a tight threshold
+	// (the original 800ms) misclassified active rendering as idleness.
+	// Empirical: real Claude Code v2.1.146 takes ~2-4s between paste
+	// delivery and 'Booping…' becoming visible; 5s gives headroom.
 	sentinelPollInterval     = 100 * time.Millisecond
 	sentinelMaxWaitFallback  = 30 * time.Second
 	parseErrorRetryBackoff   = 100 * time.Millisecond
-	idleConsecutivePollLimit = 8
+	idleConsecutivePollLimit = 50
 
 	// bdPollTimeout caps the per-iteration `bd show --json` invocation in
 	// tryReadBeadStatus. The bd-close secondary signal (race-loop condition
@@ -934,6 +940,7 @@ func (h *TmuxAgentHandler) waitForStatusFile(ctx context.Context, exec *engine.E
 		out                 waitForStatusFileResult
 		idlePollCount       int
 		parseErrorRetryDone bool
+		lastSignature       string
 	)
 	for {
 		// Condition 0 (highest precedence): engine-initiated cancellation.
@@ -1019,20 +1026,35 @@ func (h *TmuxAgentHandler) waitForStatusFile(ctx context.Context, exec *engine.E
 			return out
 		}
 		// Condition 3: idle detection (only if no sentinel yet). Pane
-		// shows PromptPrefix and no busy indicator for N consecutive
-		// polls → declare idle and break with sentinel_missing.
+		// shows PromptPrefix and no busy indicator and CONTENT IS STABLE
+		// for N consecutive polls → declare idle and break with
+		// sentinel_missing. The content-stability check (signature equals
+		// previous poll's signature) catches the case where the agent is
+		// actively rendering output but hasn't yet reached a state with a
+		// busy indicator — observed in Claude Code 2.1+ where a multi-line
+		// paste takes seconds to render and during render the pane shows
+		// prompt-prefix + no busy indicator yet changes every poll. Without
+		// the stability guard the loop misclassified that interval as
+		// idleness within 800ms.
 		lines, _ := h.Tmux.CaptureLines(sessionName, 30)
-		if hasBusyIndicatorLines(lines, busyIndicators) {
+		signature := paneContentSignature(lines)
+		switch {
+		case hasBusyIndicatorLines(lines, busyIndicators):
 			idlePollCount = 0
-		} else if promptPrefix != "" && hasPromptPrefixLines(lines, promptPrefix) {
+		case signature != lastSignature:
+			// Pane is actively changing — content rendering, scrolling,
+			// agent producing output. Not idle.
+			idlePollCount = 0
+		case promptPrefix != "" && hasPromptPrefixLines(lines, promptPrefix):
 			idlePollCount++
 			if idlePollCount >= idleConsecutivePollLimit {
 				out.IdleDetected = true
 				return out
 			}
-		} else {
+		default:
 			idlePollCount = 0
 		}
+		lastSignature = signature
 		time.Sleep(sentinelPollInterval)
 	}
 	// Condition 5: deadline exceeded with no winning signal.
@@ -1523,6 +1545,30 @@ func firstLine(s string) string {
 // NBSP normalization stays consistent across the race-loop idle detector.
 func normalizeLine(line string) string {
 	return strings.ReplaceAll(strings.TrimSpace(line), " ", " ")
+}
+
+// paneContentSignature builds a content-stability fingerprint for the
+// race loop's idle detector. Concatenates normalized lines, EXCLUDING the
+// last 2 lines so transient status-bar redraws (tmux's `◉ xhigh · /effort`
+// timer, mode chips, agent-picker hints) don't masquerade as activity.
+// The signature is used only for equality comparison — its bytes are not
+// surfaced to telemetry — so a plain join is sufficient (no hashing needed).
+func paneContentSignature(lines []string) string {
+	if len(lines) <= 2 {
+		// Pane too small to strip — use everything; better signal than nothing.
+		var b strings.Builder
+		for _, l := range lines {
+			b.WriteString(normalizeLine(l))
+			b.WriteByte('\n')
+		}
+		return b.String()
+	}
+	var b strings.Builder
+	for _, l := range lines[:len(lines)-2] {
+		b.WriteString(normalizeLine(l))
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 // hasPromptPrefixLines mirrors tmux/output.go::hasPromptPrefix for use in
