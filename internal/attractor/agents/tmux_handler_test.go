@@ -618,6 +618,152 @@ func TestTmuxPaste_AC19cInt_TemplateDefaultThroughDispatchPort(t *testing.T) {
 	}
 }
 
+// TestMultiLineBracketedPaste_AC13_LinesIntact pins AC-13: a multi-line prompt
+// (containing embedded '\n' characters) delivered via SendInputBracketed MUST
+// arrive at the pane process intact — every line present, in order — between
+// the bracketed-paste START / END markers. Tmux's `set-buffer -- text` followed
+// by `paste-buffer -p` preserves the buffer bytes verbatim, so the contract is
+// "what you pass to SendInputBracketed is exactly what the application reads
+// between ESC[200~ and ESC[201~".
+//
+// Mirrors the AC-19c paired-integration setup: the same fake claude fixture
+// (`writeFakeClaudeCapturePaste`) is used because its raw-mode read loop
+// echoes bytes between the bracketed-paste markers verbatim to /dev/tty,
+// making the received line content visible in capture-pane output. The
+// multi-line aspect is the only behavioral delta vs. AC-19c.
+//
+// Why this matters in production: the kilroy prompt composition stage joins
+// the worktree-context preamble and the node prompt with "\n\n", and node
+// prompts themselves can be multi-paragraph. Silently dropping or reordering
+// lines on paste would corrupt every multi-paragraph instruction without any
+// downstream error — a deterministic data-loss failure mode that capture-pane
+// would not surface unless we assert on the individual lines arriving.
+func TestMultiLineBracketedPaste_AC13_LinesIntact(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+
+	scriptDir := t.TempDir()
+	fakeScriptPath := writeFakeClaudeCapturePaste(t, scriptDir)
+
+	reg := templates.DefaultRegistry()
+	claudeTmpl := reg.Get("claude")
+	if claudeTmpl == nil {
+		t.Fatalf("registry missing claude template")
+	}
+	claudeTmpl.Binary = fakeScriptPath
+	reg.Register(*claudeTmpl)
+
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	// Three distinct line markers — each unique and recognizable so a
+	// dropped-line or reordering bug is observable.
+	const (
+		lineOne   = "LINE_ONE_AC13_MARKER"
+		lineTwo   = "LINE_TWO_AC13_MARKER"
+		lineThree = "LINE_THREE_AC13_MARKER"
+	)
+	multiLinePrompt := lineOne + "\n" + lineTwo + "\n" + lineThree
+
+	node := model.NewNode("ac13_int_node")
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt"] = multiLinePrompt
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			Options: engine.RunOptions{RunID: "ac13-int"},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if outcome.Status != runtime.StatusSuccess {
+		t.Fatalf("status = %q, want success (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+
+	respPath := filepath.Join(logsRoot, "ac13_int_node", "response.md")
+	respBytes, err := os.ReadFile(respPath)
+	if err != nil {
+		t.Fatalf("read response.md: %v", err)
+	}
+	resp := string(respBytes)
+
+	// Assertion 1: bracketed-paste sentinel present — proves the paste path
+	// was taken (vs. argv dispatch which would skip set-buffer/paste-buffer).
+	const bracketedPasteSentinel = "PASTE_BRACKETED_START_OBSERVED"
+	if !strings.Contains(resp, bracketedPasteSentinel) {
+		t.Fatalf("response = %q, want to contain bracketed-paste sentinel %q (paste path must run)", resp, bracketedPasteSentinel)
+	}
+
+	// Assertion 2: each of the three line markers MUST appear in the captured
+	// pane output. The fixture's raw-mode read loop emits inter-marker bytes
+	// verbatim to /dev/tty, so a dropped line would mean the marker is absent
+	// from response.md.
+	for _, line := range []string{lineOne, lineTwo, lineThree} {
+		if !strings.Contains(resp, line) {
+			t.Errorf("response = %q, want to contain line marker %q (multi-line paste must preserve every line)", resp, line)
+		}
+	}
+
+	// Assertion 3: the three line markers MUST appear in order — a reordering
+	// bug would shuffle them. Use strings.Index to compare absolute positions.
+	idxOne := strings.Index(resp, lineOne)
+	idxTwo := strings.Index(resp, lineTwo)
+	idxThree := strings.Index(resp, lineThree)
+	if idxOne < 0 || idxTwo < 0 || idxThree < 0 {
+		// Already reported by Assertion 2; skip the structural checks.
+		return
+	}
+	if !(idxOne < idxTwo && idxTwo < idxThree) {
+		t.Errorf("line ordering wrong: idx(one)=%d idx(two)=%d idx(three)=%d, want one < two < three", idxOne, idxTwo, idxThree)
+	}
+
+	// Assertion 4 (the falsifiability anchor): the three markers MUST land on
+	// distinct lines of the captured pane output. A bug that collapsed '\n'
+	// to ' ' inside SendInputBracketed would let assertions 2+3 still pass
+	// (all markers present, in order) but would put them on a SINGLE line.
+	// This assertion is what makes the test falsifiable against the
+	// newline-preservation contract — without it, the test is testing-theater
+	// for AC-13 (it would pass for both correct and newline-stripping impls).
+	markerLineSet := map[int]string{}
+	for lineIdx, lineText := range strings.Split(resp, "\n") {
+		for _, marker := range []string{lineOne, lineTwo, lineThree} {
+			if strings.Contains(lineText, marker) {
+				if existing, dup := markerLineSet[lineIdx]; dup {
+					t.Errorf("markers %q and %q share captured-pane line %d (\"%s\"); '\\n' delimiters must be preserved across bracketed paste", existing, marker, lineIdx, lineText)
+				}
+				markerLineSet[lineIdx] = marker
+			}
+		}
+	}
+	if len(markerLineSet) < 3 {
+		t.Errorf("expected 3 distinct captured-pane lines carrying the markers (one per input line), got %d: %+v", len(markerLineSet), markerLineSet)
+	}
+}
+
 // TestTmuxPaste_AC18bInt_NodeAttrOverrideThroughDispatchPort is the paired-
 // integration counterpart of AC-18 (B-CRIT-9): the pure resolver unit test
 // (TestResolveEffectivePromptMode_AC18_NodeAttrWins) pins rung 2 of the
