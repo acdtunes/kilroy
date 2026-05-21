@@ -131,6 +131,46 @@ func assertSessionDestroyed(t *testing.T, sessionName string) {
 	}
 }
 
+// TestStatusInvalidEnum_AC10d exercises step 02-30 AC-10d: the sentinel
+// parses with a non-empty "status" field but the value is not in the
+// recognized enum {success, fail, failure}. Classification: deterministic /
+// status_parse_error; FailureReason surfaces the invalid value.
+// Closes B-CRIT-5 schema-validation gap.
+func TestStatusInvalidEnum_AC10d(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	outcome, events, sessionName := runRaceLoopHarness(t, raceLoopHarness{
+		mode:    "ready_then_write_invalid_enum",
+		timeout: 5 * time.Second,
+		runID:   "ac10d-int",
+		nodeID:  "ac10d_node",
+	})
+	if outcome.Status != runtime.StatusFail {
+		t.Fatalf("status = %q, want StatusFail (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+	if got, want := outcome.Meta["failure_class"], "deterministic"; got != want {
+		t.Errorf("Meta[failure_class] = %v, want %q", got, want)
+	}
+	if got, want := outcome.Meta["failure_subtype"], "status_parse_error"; got != want {
+		t.Errorf("Meta[failure_subtype] = %v, want %q", got, want)
+	}
+	if !strings.Contains(outcome.FailureReason, "unknown") {
+		t.Errorf("FailureReason = %q, want to contain 'unknown'", outcome.FailureReason)
+	}
+	var found bool
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "status_parse_error" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("progress.ndjson missing {event:tmux_paste_failure, subtype:status_parse_error}; got %d events", len(events))
+	}
+	assertSessionDestroyed(t, sessionName)
+}
+
 // TestStatusMissingField_AC10c exercises step 02-29 AC-10c: the sentinel
 // parses as JSON but the schema-required "status" field is absent.
 // Classification: deterministic / status_parse_error.
