@@ -921,9 +921,13 @@ func shellQuoteSimple(s string) string {
 // probe: invokes `<tmpl.Binary> --version` with a tight timeout, compares the
 // trimmed first line of stdout against tmpl.UIVersion, and on mismatch emits
 // a NON-FATAL `tmux_paste_ui_version_mismatch` warning event to
-// progress.ndjson. Both tmpl.UIVersion empty and probe-side errors (binary
-// missing, --version not supported, timeout) are NO-OPs — drift signals are
-// strictly advisory and MUST NOT short-circuit dispatch. The env map passed
+// progress.ndjson. When tmpl.UIVersion is empty the probe is a NO-OP (no pin
+// to compare against). When the probe itself fails (binary missing, exit
+// non-zero, timeout) OR returns empty/unparseable output, the handler emits
+// `tmux_paste_ui_version_unknown` with `template_ui_version` and `probe_error`
+// keys (AC-24b / B-SIG-3 fallback) so operators can see drift telemetry was
+// attempted but the installed CLI could not be probed. Neither event short-
+// circuits dispatch — drift signals are strictly advisory. The env map passed
 // to the probe mirrors the env the tmux session will receive so user-supplied
 // version-affecting env vars (e.g. FAKE_CLAUDE_VERSION_STRING in tests, or
 // real version-pinning vars in production) are honored consistently.
@@ -942,11 +946,26 @@ func emitUIVersionMismatchIfDrifted(ctx context.Context, exec *engine.Execution,
 	}
 	out, err := cmd.Output()
 	if err != nil {
-		// Probe-side failure — advisory only, do not block dispatch.
+		// Probe-side failure — AC-24b: emit `tmux_paste_ui_version_unknown`
+		// (advisory only, does not block dispatch).
+		exec.Engine.AppendProgress(map[string]any{
+			"event":                "tmux_paste_ui_version_unknown",
+			"template_ui_version":  tmpl.UIVersion,
+			"probe_error":          err.Error(),
+			"tool":                 tmpl.Name,
+		})
 		return
 	}
 	got := strings.TrimSpace(firstLine(string(out)))
 	if got == "" {
+		// Probe returned no parseable version string — same fallback as
+		// probe-side failure (AC-24b / B-SIG-3).
+		exec.Engine.AppendProgress(map[string]any{
+			"event":                "tmux_paste_ui_version_unknown",
+			"template_ui_version":  tmpl.UIVersion,
+			"probe_error":          "empty version output",
+			"tool":                 tmpl.Name,
+		})
 		return
 	}
 	if got == strings.TrimSpace(tmpl.UIVersion) {

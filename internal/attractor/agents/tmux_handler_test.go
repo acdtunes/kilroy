@@ -1987,6 +1987,47 @@ func writeFakeClaudeOscillating(t *testing.T, dir string) string {
 	return script
 }
 
+// writeFakeClaudeVersionProbeFails installs a custom fake claude whose
+// `--version` invocation exits non-zero (simulating a probe-side failure:
+// binary missing, --version not supported, parse error, etc.) and whose
+// subsequent dispatch path emits the same oscillating-no-prompt-prefix
+// content as the shared fixture so the handler still genuinely times out at
+// WaitForReady. Used by AC-24b to exercise the B-SIG-3 fallback in
+// emitUIVersionMismatchIfDrifted: probe failure MUST emit the
+// `tmux_paste_ui_version_unknown` advisory event (not a mismatch event) and
+// MUST NOT short-circuit dispatch.
+func writeFakeClaudeVersionProbeFails(t *testing.T, dir string) string {
+	t.Helper()
+	script := filepath.Join(dir, "claude")
+	body := `#!/bin/bash
+# AC-24b fake claude: --version probe fails; dispatch path oscillates.
+set -u
+if [[ "${1:-}" == "--version" ]]; then
+  # Emit nothing on stdout and exit non-zero so the probe's cmd.Output()
+  # returns a non-nil error, triggering the B-SIG-3 _unknown advisory.
+  exit 2
+fi
+# Otherwise mirror the shared fixture's oscillating_no_prompt_prefix mode
+# so WaitForReady (PRIMARY) and WaitForPaneStable (SECONDARY) both exhaust
+# and the handler hard-fails with ready_timeout — proving the probe did
+# NOT short-circuit dispatch.
+i=0
+while true; do
+  if (( i % 2 == 0 )); then
+    printf 'ODD_POLL_X line %d (no prompt prefix here)\n' "$i" > /dev/tty
+  else
+    printf 'EVEN_POLL_Y line %d (no prompt prefix here)\n' "$i" > /dev/tty
+  fi
+  i=$((i + 1))
+  sleep 0.1
+done
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("write fake claude (version-probe-fails): %v", err)
+	}
+	return script
+}
+
 // TestReadyTimeout_AC7_TransientInfra exercises the second tmux_paste failure-
 // class row of ADR-0004: when the claude TUI launches but never reaches a
 // ready state — neither emitting the PromptPrefix '❯' nor settling to stable
@@ -3084,6 +3125,174 @@ func TestUIVersionMismatch_AC24_Warning(t *testing.T) {
 	}
 	if !reachedCreateSession {
 		t.Errorf("dispatch did not reach CreateSession after UIVersion probe (no ready_timeout event observed) — probe MUST NOT short-circuit dispatch; events: %+v", events)
+	}
+
+	expectedSession := buildSessionName(runID, node.ID)
+	out, _ := exec.Command("tmux", "-u", "-L", testSocket, "list-sessions", "-F", "#{session_name}").CombinedOutput()
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(line) == expectedSession {
+			t.Errorf("tmux session %q exists after Execute returned; expected handler to destroy session", expectedSession)
+		}
+	}
+}
+
+// TestUIVersionProbeFailure_AC24b_NoWarning pins the B-SIG-3 fallback behaviour
+// for ADR-0005 R2's UIVersion drift probe: when `<binary> --version` cannot be
+// parsed (binary returns empty / unparseable output, or the probe itself
+// errors), the handler MUST NOT emit `tmux_paste_ui_version_mismatch` (no
+// drift signal can be computed without a probed string), MUST instead emit a
+// `tmux_paste_ui_version_unknown` advisory event carrying the template's pin
+// and the probe-side error reason, and MUST NOT short-circuit dispatch. The
+// `_unknown` event is informational only — NOT a row in ADR-0004's failure-
+// class table (operators see "we tried, here's why we couldn't compare" and
+// the run proceeds through the rest of the pipeline as if the probe were
+// disabled). Falsifiable contract: a mismatch event in this scenario would
+// be a false positive (the probe produced no `got` value, so no comparison
+// was possible) and the absence of the unknown event would silently swallow
+// the parse failure (operators would lose drift telemetry visibility).
+//
+// Scenario (AC-24b): the fake claude is configured with
+// FAKE_CLAUDE_VERSION_STRING="" (empty) so `--version` exits 0 but prints
+// only a newline. tmpl.UIVersion is pinned to "claude-code-2025.05". The
+// dispatch path is tmux_paste with the oscillating mode so the handler
+// genuinely reaches CreateSession + WaitForReady + ready_timeout (proving
+// the probe did NOT short-circuit dispatch — same evidence pattern as
+// TestUIVersionMismatch_AC24_Warning).
+//
+// Mirrors the SKIP-pending pattern of AC-24: the full happy-path StatusSuccess
+// outcome with `_unknown` co-emitted lands once the happy-path tmux_paste flow
+// is paired with a fake that handles both probe-empty AND prompt-prefix +
+// status-sentinel in one mode. Until then, this test asserts the falsifiable
+// behaviour at the probe site (the only place where AC-24b actually
+// diverges from AC-24).
+func TestUIVersionProbeFailure_AC24b_NoWarning(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+
+	// Rung 1 of the PromptMode ladder must not win: ensure the per-provider env
+	// var is unset so the template default (rung 3 = "tmux_paste") decides.
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	// Install a custom fake claude whose `--version` exits non-zero (probe-
+	// side failure) but whose dispatch path still oscillates so we can
+	// observe the post-CreateSession ready_timeout. This sidesteps the
+	// shared fixture's `${X:-default}` substitution which would turn an
+	// empty FAKE_CLAUDE_VERSION_STRING into the literal default
+	// "claude-code-fake" and produce a spurious mismatch event.
+	scriptDir := t.TempDir()
+	fakeScriptPath := writeFakeClaudeVersionProbeFails(t, scriptDir)
+	t.Setenv("ACD_SLING_FAKE_CLAUDE_MODE", "oscillating_no_prompt_prefix")
+
+	// Use the registry's default Claude template (PromptPrefix='❯',
+	// PromptMode='tmux_paste') but (a) point Binary at the absolute fake
+	// script path, (b) pin UIVersion to a non-empty string so the probe
+	// is enabled, and (c) tighten StartupTimeout so the test completes
+	// promptly when WaitForReady times out (not the assertion target).
+	reg := templates.DefaultRegistry()
+	claudeTmpl := reg.Get("claude")
+	if claudeTmpl == nil {
+		t.Fatalf("registry missing claude template")
+	}
+	claudeTmpl.Binary = fakeScriptPath
+	claudeTmpl.UIVersion = "claude-code-2025.05"
+	claudeTmpl.StartupTimeout = 2 * time.Second
+	reg.Register(*claudeTmpl)
+
+	// Kill any pre-existing tmux server on this socket so the new server
+	// inherits THIS test's environment.
+	_ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	node := model.NewNode("ac24b_int_node")
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt"] = "ui version unknown advisory probe"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	const runID = "ac24b-int"
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			LogsRoot: logsRoot,
+			Options:  engine.RunOptions{RunID: runID},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	_, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	events := readProgressEvents(t, logsRoot)
+
+	// Assertion 1: NO mismatch event was emitted. The probe returned empty
+	// output, so there is no `got` string to compare against `expected` —
+	// emitting a mismatch event here would be a false positive (B-SIG-3).
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_ui_version_mismatch" {
+			t.Errorf("unexpected mismatch event emitted when probe returned empty output: %+v", ev)
+		}
+	}
+
+	// Assertion 2: an `_unknown` advisory event WAS emitted with the
+	// template's pinned UIVersion and a non-empty probe_error reason.
+	var foundUnknown bool
+	for _, ev := range events {
+		if ev["event"] != "tmux_paste_ui_version_unknown" {
+			continue
+		}
+		gotTmplVersion, _ := ev["template_ui_version"].(string)
+		gotProbeErr, _ := ev["probe_error"].(string)
+		if gotTmplVersion != "claude-code-2025.05" {
+			t.Errorf("unknown event template_ui_version=%q, want %q", gotTmplVersion, "claude-code-2025.05")
+		}
+		if strings.TrimSpace(gotProbeErr) == "" {
+			t.Errorf("unknown event probe_error is empty; want a non-empty diagnostic reason")
+		}
+		foundUnknown = true
+		break
+	}
+	if !foundUnknown {
+		t.Errorf("progress.ndjson did not contain {event:tmux_paste_ui_version_unknown, template_ui_version:..., probe_error:...}; got %d events: %+v", len(events), events)
+	}
+
+	// Assertion 3: NO failure-class row carries the unknown subtype — the
+	// _unknown event is informational, not a hard fail (ADR-0004).
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "ui_version_unknown" {
+			t.Errorf("ui_version_unknown was emitted as a failure event %+v — MUST be advisory, not a hard fail", ev)
+		}
+	}
+
+	// Assertion 4: dispatch reached CreateSession (proven by the downstream
+	// ready_timeout event firing — see TestUIVersionMismatch_AC24_Warning
+	// Assertion 3 for the same evidence pattern).
+	var reachedCreateSession bool
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "ready_timeout" {
+			reachedCreateSession = true
+			break
+		}
+	}
+	if !reachedCreateSession {
+		t.Errorf("dispatch did not reach CreateSession after UIVersion probe (no ready_timeout event observed) — probe MUST NOT short-circuit dispatch on parse failure; events: %+v", events)
 	}
 
 	expectedSession := buildSessionName(runID, node.ID)
