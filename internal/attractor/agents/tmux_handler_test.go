@@ -3136,6 +3136,204 @@ func TestUIVersionMismatch_AC24_Warning(t *testing.T) {
 	}
 }
 
+// writeFakeClaudeStableNoPromptThenSuccess installs a fake claude whose
+// startup path defeats the PRIMARY readiness signal (PromptPrefix never
+// appears) but immediately settles into pane silence so the SECONDARY
+// "pane stable for N polls" signal latches within the secondary's bounded
+// poll window. Once the handler proceeds to the SendInputBracketed step,
+// the fake consumes stdin until EOF (C-d), writes a `{"status":"success"}`
+// payload to KILROY_STAGE_STATUS_PATH, and exits 0 so the handler observes
+// the success sentinel and returns StatusSuccess. The `--version` arm
+// returns the same string the test's tmpl.UIVersion is pinned to so the
+// UIVersion probe does not interfere with the degraded-readiness assertion.
+func writeFakeClaudeStableNoPromptThenSuccess(t *testing.T, dir string) string {
+	t.Helper()
+	script := filepath.Join(dir, "claude")
+	body := `#!/bin/bash
+# AC-25 fake claude: stable_no_prompt_then_write_success.
+# Primary readiness signal (PromptPrefix '❯') NEVER appears. Pane settles
+# to a single static "loading..." line so the SECONDARY "pane stable for N
+# polls" signal latches within its bounded window. After receiving stdin
+# (the bracketed paste followed by C-d EOF), writes the success sentinel.
+set -u
+if [[ "${1:-}" == "--version" ]]; then
+  printf '%s\n' "${FAKE_CLAUDE_VERSION_STRING:-claude-code-ac25}"
+  exit 0
+fi
+# Print exactly one line — does NOT contain '❯' (claude PromptPrefix), so
+# WaitForReady cannot latch on the primary signal. After this line, the
+# pane stays quiet so WaitForPaneStable sees identical snapshots across
+# its threshold of consecutive polls and returns nil.
+printf 'loading...\n' > /dev/tty 2>/dev/null || printf 'loading...\n'
+# Consume stdin until EOF (the handler sends bracketed paste then C-d).
+# cat blocks until EOF, giving the handler time to drive its
+# SendInputBracketed call without us racing past it.
+cat > /dev/null 2>&1 || true
+# Write the success sentinel atomically (write to .tmp then rename) so the
+# handler's tryReadStageStatus never observes a partial file. Required for
+# the StatusSuccess outcome contract.
+if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+  printf '%s' '{"status":"success"}' > "${KILROY_STAGE_STATUS_PATH}.tmp"
+  mv "${KILROY_STAGE_STATUS_PATH}.tmp" "${KILROY_STAGE_STATUS_PATH}"
+fi
+exit 0
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("write fake claude (stable-no-prompt-then-success): %v", err)
+	}
+	return script
+}
+
+// TestReadinessDegraded_AC25_SecondaryWins pins the ADR-0005 R2 secondary-
+// readiness telemetry contract: when the PRIMARY signal (PromptPrefix seen
+// by WaitForReady) does NOT fire within StartupTimeout but the SECONDARY
+// signal (pane content stable for N consecutive polls) latches inside its
+// bounded fallback window, the handler MUST emit a NON-FATAL
+// `tmux_paste_readiness_degraded` advisory event carrying
+// `reason:"prompt_prefix_not_seen"` so operators see readiness drift
+// early, then continue dispatch through the rest of the tmux_paste pipeline
+// (SendInputBracketed → status sentinel race → StatusSuccess). The event
+// is informational only — NOT a row in ADR-0004's failure-class table.
+// Falsifiable contract: absence of the degraded event would silently mask a
+// PrimaryPrefix mismatch from operators; the same scenario yielding
+// StatusFail would imply the handler treats degraded readiness as a hard
+// fail (violating the R2 fallback semantics).
+//
+// Scenario (AC-25): the fake claude prints a single "loading..." line and
+// then stays quiet (no PromptPrefix '❯' ever emitted), consumes the
+// bracketed paste on stdin, writes a `{"status":"success"}` payload to
+// KILROY_STAGE_STATUS_PATH, and exits. The handler's PRIMARY WaitForReady
+// times out at StartupTimeout=2s; the SECONDARY WaitForPaneStable latches
+// because the pane content is identical across 3 consecutive 200ms polls;
+// the degraded event fires; SendInputBracketed delivers the prompt; the
+// status sentinel is observed; Outcome = StatusSuccess.
+func TestReadinessDegraded_AC25_SecondaryWins(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+
+	// Rung 1 of the PromptMode ladder must not win: ensure the per-provider env
+	// var is unset so the template default (rung 3 = "tmux_paste") decides.
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	scriptDir := t.TempDir()
+	fakeScriptPath := writeFakeClaudeStableNoPromptThenSuccess(t, scriptDir)
+	// Set version env to match what the fake reports so the UIVersion probe
+	// does not emit a mismatch event — keeps the assertion focused on the
+	// readiness_degraded contract.
+	t.Setenv("FAKE_CLAUDE_VERSION_STRING", "claude-code-ac25")
+
+	reg := templates.DefaultRegistry()
+	claudeTmpl := reg.Get("claude")
+	if claudeTmpl == nil {
+		t.Fatalf("registry missing claude template")
+	}
+	claudeTmpl.Binary = fakeScriptPath
+	// Match what the fake reports so the probe emits no telemetry.
+	claudeTmpl.UIVersion = "claude-code-ac25"
+	// Tight StartupTimeout so the primary signal exhausts promptly; the
+	// secondary signal's bounded window (3 polls * 200ms = 600ms minimum,
+	// bounded above at threshold*2 polls = 1.2s) lets the test stay under
+	// the package timeout while still exercising the genuine fallback.
+	claudeTmpl.StartupTimeout = 2 * time.Second
+	reg.Register(*claudeTmpl)
+
+	_ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	node := model.NewNode("ac25_int_node")
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt"] = "readiness degraded secondary win"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	const runID = "ac25-int"
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			LogsRoot: logsRoot,
+			Options:  engine.RunOptions{RunID: runID},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	events := readProgressEvents(t, logsRoot)
+
+	// Assertion 1: the degraded advisory event was emitted with the pinned
+	// reason key. Falsifiable contract — absence means operators lose drift
+	// visibility.
+	var foundDegraded bool
+	for _, ev := range events {
+		if ev["event"] != "tmux_paste_readiness_degraded" {
+			continue
+		}
+		gotReason, _ := ev["reason"].(string)
+		if gotReason != "prompt_prefix_not_seen" {
+			t.Errorf("readiness_degraded reason=%q, want %q", gotReason, "prompt_prefix_not_seen")
+		}
+		foundDegraded = true
+		break
+	}
+	if !foundDegraded {
+		t.Errorf("progress.ndjson did not contain {event:tmux_paste_readiness_degraded, reason:prompt_prefix_not_seen, ...}; got %d events: %+v", len(events), events)
+	}
+
+	// Assertion 2: the degraded event is NOT classified as a failure row in
+	// ADR-0004 (no tmux_paste_failure with a degraded-related subtype).
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "readiness_degraded" {
+			t.Errorf("readiness_degraded was emitted as a failure event %+v — MUST be advisory, not a hard fail", ev)
+		}
+	}
+
+	// Assertion 3: NO ready_timeout failure event was emitted — the
+	// secondary signal latched, so the handler MUST NOT have fallen through
+	// to the both-signals-exhausted hard-fail branch.
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "ready_timeout" {
+			t.Errorf("ready_timeout was emitted despite secondary signal succeeding %+v — degraded path MUST proceed, not hard-fail", ev)
+		}
+	}
+
+	// Assertion 4: the Outcome is StatusSuccess — the full happy-path
+	// completed via the degraded readiness arm (PRIMARY missed, SECONDARY
+	// latched, paste delivered, status sentinel observed). This is the
+	// behavioural contract that distinguishes AC-25 (degraded but recovered)
+	// from AC-7 (both signals exhausted → hard fail).
+	if outcome.Status != runtime.StatusSuccess {
+		t.Errorf("Outcome.Status = %q, want StatusSuccess (FailureReason=%q); events: %+v", outcome.Status, outcome.FailureReason, events)
+	}
+
+	// Assertion 5: the tmux session is destroyed (no leaks).
+	expectedSession := buildSessionName(runID, node.ID)
+	out, _ := exec.Command("tmux", "-u", "-L", testSocket, "list-sessions", "-F", "#{session_name}").CombinedOutput()
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(line) == expectedSession {
+			t.Errorf("tmux session %q exists after Execute returned; expected handler to destroy session", expectedSession)
+		}
+	}
+}
+
 // TestUIVersionProbeFailure_AC24b_NoWarning pins the B-SIG-3 fallback behaviour
 // for ADR-0005 R2's UIVersion drift probe: when `<binary> --version` cannot be
 // parsed (binary returns empty / unparseable output, or the probe itself

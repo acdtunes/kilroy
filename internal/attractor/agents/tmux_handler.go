@@ -203,6 +203,22 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 					},
 				}, nil
 			}
+			// AC-25 (ADR-0005 R2): PRIMARY signal exhausted but SECONDARY
+			// "pane stable" signal latched. The readiness probe succeeded via
+			// the fallback path — emit a NON-FATAL telemetry event so
+			// operators see readiness drift early (the installed CLI did not
+			// print the configured PromptPrefix). Informational only —
+			// dispatch proceeds normally, the event is NOT a row in ADR-0004.
+			if exec != nil && exec.Engine != nil {
+				exec.Engine.AppendProgress(map[string]any{
+					"event":         "tmux_paste_readiness_degraded",
+					"reason":        "prompt_prefix_not_seen",
+					"node_id":       node.ID,
+					"tool":          toolName,
+					"session":       sessionName,
+					"primary_error": primaryErr.Error(),
+				})
+			}
 		}
 		// Readiness probe succeeded (primary OR secondary). Before proceeding
 		// to the rest of the tmux_paste pipeline (SendInputBracketed,
