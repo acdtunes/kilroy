@@ -68,11 +68,16 @@ func Claude() Template {
 		// commit, and exit cleanly after writing the success sentinel.
 		// Without it the race loop's instant teardown kills claude mid-
 		// bd close and the bead is left in_progress — observed in
-		// acd-city-0j7 smoke 4. 5s is empirical against Claude Code
-		// v2.1.147: bd close typically takes 0.5-1.5s, a final commit
-		// (if any) adds a second or two, and claude's exit handler runs
-		// in ms.
-		PostSentinelGrace: 5 * time.Second,
+		// acd-city-0j7 smoke 4. 5s turned out to be too tight in smoke 6:
+		// claude's bash subprocess wrapper + bd note + bd close
+		// (each ~1s in steady state, more under dolt-server warmup) plus
+		// claude's own result-rendering can comfortably exceed 5s. 60s is
+		// the upper end of "any reasonable post-completion housekeeping"
+		// (per operator); fast agents still exit promptly because the
+		// grace window short-circuits on pane death, so this is a cap not
+		// a floor. A hung agent still pays at most this 60s before the
+		// handler force-destroys and emits tmux_paste_grace_expired.
+		PostSentinelGrace: 60 * time.Second,
 	}
 }
 
