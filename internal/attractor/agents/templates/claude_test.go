@@ -46,6 +46,56 @@ func TestClaude_BuildArgs_TmuxPaste_OmitsHeadlessFlagsAndPrompt(t *testing.T) {
 	}
 }
 
+// AC-14b: BuildArgs under PromptMode="arg" (legacy headless mode).
+//
+// Pure unit test: given a claude Template with PromptMode="arg",
+// calling BuildArgs(prompt="hello", workDir="/tmp/wt", model="claude-opus-4-7")
+// MUST return a slice that:
+//   - contains "--bare"
+//   - contains "--print"
+//   - contains "--output-format" followed immediately by "stream-json"
+//   - contains "--verbose"
+//   - contains "--model" followed immediately by "claude-opus-4-7"
+//   - has "hello" as its trailing positional argument
+//
+// Rationale (ADR-0005 R1): arg-mode path stays first-class and byte-identical
+// to today's headless behavior. This pins the contract so the new tmux_paste
+// branch cannot regress the legacy invocation.
+//
+// The closure produced by Claude() captures the inner Template (with
+// PromptMode="tmux_paste"), so the test cannot reach arg-mode by mutating
+// the returned Template's PromptMode field. Instead, the test constructs
+// its own Template with PromptMode="arg" and binds BuildArgs via the
+// package-private buildClaudeArgs helper.
+func TestClaude_BuildArgs_ArgMode_PreservesLegacyHeadlessInvocation(t *testing.T) {
+	tmpl := Template{PromptMode: "arg"}
+	tmpl.BuildArgs = buildClaudeArgs(&tmpl)
+
+	args := tmpl.BuildArgs("hello", "/tmp/wt", "claude-opus-4-7")
+
+	// Must contain --bare, --print, --verbose.
+	for _, flag := range []string{"--bare", "--print", "--verbose"} {
+		if !containsArg(args, flag) {
+			t.Errorf("expected args to contain %q, got %v", flag, args)
+		}
+	}
+
+	// Must contain --output-format stream-json as adjacent pair.
+	if !containsArgPair(args, "--output-format", "stream-json") {
+		t.Errorf("expected args to contain --output-format stream-json as adjacent pair, got %v", args)
+	}
+
+	// Must contain --model claude-opus-4-7 as adjacent pair.
+	if !containsArgPair(args, "--model", "claude-opus-4-7") {
+		t.Errorf("expected args to contain --model claude-opus-4-7 as adjacent pair, got %v", args)
+	}
+
+	// Must end with "hello" as the trailing positional argument.
+	if len(args) == 0 || args[len(args)-1] != "hello" {
+		t.Errorf("expected args to end with trailing positional %q, got %v", "hello", args)
+	}
+}
+
 // containsArg reports whether args contains target.
 func containsArg(args []string, target string) bool {
 	for _, a := range args {
