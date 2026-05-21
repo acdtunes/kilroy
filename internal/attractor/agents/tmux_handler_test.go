@@ -182,6 +182,20 @@ func TestResolveEffectivePromptMode_AC19_TemplateDefault(t *testing.T) {
 	}
 }
 
+// TestResolveEffectivePromptMode_AC18_NodeAttrWins asserts rung 2 of the
+// PromptMode resolution ladder (ADR-0005 R4): when KILROY_ANTHROPIC_PROMPT_MODE
+// is unset (envValue=""), the node attribute "prompt_mode" overrides the
+// template's PromptMode default. This pins the second rung — between the
+// env-level override (rung 1) and the template default (rung 3) — so a DOT
+// author can opt a single node into tmux_paste even when the template defaults
+// to arg, without setting environment variables.
+func TestResolveEffectivePromptMode_AC18_NodeAttrWins(t *testing.T) {
+	got := resolveEffectivePromptMode("", "tmux_paste", "arg")
+	if got != "tmux_paste" {
+		t.Fatalf("resolveEffectivePromptMode(\"\", \"tmux_paste\", \"arg\") = %q, want %q", got, "tmux_paste")
+	}
+}
+
 // writeFakeClaudeEchoArgvThenReady creates a bash script that simulates the
 // fake-claude `echo_argv_then_ready` mode used by AC-14a-int: echoes argv
 // (prefixed with [claude]) to stdout, prints the prompt prefix, writes a
