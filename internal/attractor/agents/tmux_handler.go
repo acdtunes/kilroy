@@ -89,17 +89,68 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 	case "arg":
 		// Legacy code path below — fall through unchanged.
 	case "tmux_paste":
-		// Stub: replaced incrementally by steps 02-20+. Until the tmux_paste
-		// branch is fully wired, return a hard fail so we never silently
-		// succeed via the arg-mode path. The `tmux_paste_not_implemented`
-		// subtype is an internal marker not in the ADR-0004 table; it
-		// disappears when 02-20 lands.
+		// Incremental tmux_paste branch. Step 02-20 lands the first real
+		// primitive (CreateSession) and its failure-class row from ADR-0004
+		// (`create_session_failed → transient_infra`). Subsequent steps
+		// layer WaitForReady, SendInputBracketed, and the status-file race
+		// on top of the post-CreateSession success path below.
+		runID := ""
+		if exec != nil && exec.Engine != nil {
+			runID = exec.Engine.Options.RunID
+		}
+		sessionName := buildSessionName(runID, node.ID)
+		env := buildTmuxAgentEnv(tmpl, exec, node.ID)
+		workDir := ""
+		if exec != nil {
+			workDir = exec.WorktreeDir
+		}
+		// Command is the interactive CLI invocation (no prompt argv — the
+		// prompt is delivered later via bracketed paste). For AC-6 the
+		// CreateSession call fails before respawn, so the command's exact
+		// shape never matters for this failure-class row; it only matters
+		// for the success path that subsequent steps wire in.
+		modelID := strings.TrimSpace(node.Attr("llm_model", ""))
+		command := tmpl.BuildCommand("", workDir, modelID)
+		if _, err := h.Tmux.CreateSession(sessionName, workDir, command, env); err != nil {
+			failureReason := fmt.Sprintf("create tmux session: %v", err)
+			if exec != nil && exec.Engine != nil {
+				exec.Engine.AppendProgress(map[string]any{
+					"event":   "tmux_paste_failure",
+					"subtype": "create_session_failed",
+					"node_id": node.ID,
+					"tool":    toolName,
+					"session": sessionName,
+					"error":   err.Error(),
+				})
+			}
+			return runtime.Outcome{
+				Status:        runtime.StatusFail,
+				FailureReason: failureReason,
+				Meta: map[string]any{
+					"failure_class":   "transient_infra",
+					"failure_subtype": "create_session_failed",
+				},
+				ContextUpdates: map[string]any{
+					"failure_class": "transient_infra",
+					"last_stage":    node.ID,
+				},
+			}, nil
+		}
+		// CreateSession succeeded — the rest of the tmux_paste pipeline
+		// (WaitForReady, SendInputBracketed, waitForStatusFile, cleanup)
+		// lands in steps 02-21+. Until those wire in, destroy the session
+		// we just created (no cleanup leak) and return a hard fail so we
+		// never silently succeed via an incomplete branch. The
+		// `tmux_paste_post_create_session_not_implemented` subtype is an
+		// internal marker not in the ADR-0004 table; it disappears as
+		// later steps land.
+		_ = h.Tmux.DestroySession(sessionName)
 		return runtime.Outcome{
 			Status:        runtime.StatusFail,
-			FailureReason: fmt.Sprintf("tmux_paste branch not yet implemented for tool %q (step 02-19 stub)", toolName),
+			FailureReason: fmt.Sprintf("tmux_paste branch post-CreateSession not yet implemented for tool %q (step 02-20 stub)", toolName),
 			Meta: map[string]any{
 				"failure_class":   "deterministic",
-				"failure_subtype": "tmux_paste_not_implemented",
+				"failure_subtype": "tmux_paste_post_create_session_not_implemented",
 			},
 			ContextUpdates: map[string]any{
 				"failure_class": "deterministic",

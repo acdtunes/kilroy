@@ -1393,3 +1393,159 @@ func TestUnknownPromptMode_AC11b_DefensiveFailure(t *testing.T) {
 		}
 	}
 }
+
+// TestCreateSessionFailed_AC6_TransientInfra exercises the first real failure
+// row of ADR-0004's tmux_paste branch: when `tmux.Manager.CreateSession` itself
+// fails at the OS level (because the configured socket path is unwritable),
+// the handler MUST translate that into a transient-infra outcome with the
+// `create_session_failed` subtype, emit the matching R8 telemetry event, and
+// guarantee no tmux session was leaked (vacuously true — CreateSession failed
+// before any pane existed).
+//
+// Scenario (AC-6): given a kilroy node with agent_tool="claude" and the claude
+// template's default PromptMode="tmux_paste", and a TMUX_TMPDIR pointing at
+// "/var/empty/nonexistent-socket-<timestamp>" (a path tmux cannot create the
+// socket under because /var/empty is root-owned and immutable on macOS),
+// invoking TmuxAgentHandler.Execute MUST produce an Outcome carrying the
+// transient-infra failure-class contract:
+//
+//  1. Outcome.Status == StatusFail
+//  2. Meta["failure_class"] == "transient_infra"
+//  3. Meta["failure_subtype"] == "create_session_failed"
+//  4. FailureReason mentions the underlying tmux error (e.g. "create tmux session" or "no server")
+//  5. progress.ndjson contains {"event":"tmux_paste_failure","subtype":"create_session_failed", ...}
+//     (ADR-0005 R8 telemetry)
+//  6. No tmux session with this run's name exists on the configured socket
+//     (vacuously true: CreateSession never reached the point of creating one)
+//
+// This is the second failure-class row to land in dispatch (after AC-11b's
+// unknown_prompt_mode), and the FIRST that actually invokes the production
+// CreateSession primitive. It pins the contract before WaitForReady/
+// SendInputBracketed/waitForStatusFile land in later steps.
+func TestCreateSessionFailed_AC6_TransientInfra(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+
+	// Rung 1 of the PromptMode ladder must not win: ensure the per-provider env
+	// var is unset so the template default (rung 3 = "tmux_paste") decides.
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	// Force CreateSession to fail at the OS level by pointing TMUX_TMPDIR at
+	// an existing-but-unwritable directory. tmux constructs its socket parent
+	// as $TMUX_TMPDIR/tmux-<uid>/ and bails with "couldn't create directory"
+	// when mkdir there fails. /var/empty on macOS is root-owned (drwxr-xr-x
+	// root:sys), so a non-root test process cannot create tmux-<uid> under
+	// it — tmux's `new-session` therefore fails before any pane spawns.
+	//
+	// The AC-6 spec mentions "/var/empty/nonexistent-socket-<timestamp>" as
+	// the conceptual trigger, but in practice TMUX_TMPDIR must point at a
+	// directory that EXISTS (otherwise tmux falls back to /tmp) AND is not
+	// writable by the test process. /var/empty satisfies both. The timestamp
+	// suffix is captured in the socket name below for run isolation.
+	t.Setenv("TMUX_TMPDIR", "/var/empty")
+
+	// Use the registry's default Claude template (PromptMode="tmux_paste") so
+	// the dispatch routes into the tmux_paste branch where CreateSession is
+	// the first primitive called.
+	reg := templates.DefaultRegistry()
+
+	// Use a dedicated timestamped socket name so we can also assert "no
+	// session leaked" against an isolated namespace separate from the
+	// success-path tests, and so parallel test runs don't clash.
+	failingSocket := fmt.Sprintf("kilroy-ac6-fail-%d", time.Now().UnixNano())
+	mgr := tmux.NewManager(failingSocket)
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	// Engine.LogsRoot is what AppendProgress writes progress.ndjson under;
+	// share it with the Execution so both engine telemetry and the stage dir
+	// land in the same tree.
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	node := model.NewNode("ac6_int_node")
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt"] = "summarize the worktree"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	const runID = "ac6-int"
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			LogsRoot: logsRoot,
+			Options:  engine.RunOptions{RunID: runID},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	// Assertion 1: Status is fail.
+	if outcome.Status != runtime.StatusFail {
+		t.Fatalf("status = %q, want StatusFail (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+
+	// Assertions 2 & 3: Meta carries the transient-infra failure-class contract
+	// with the create_session_failed subtype.
+	if outcome.Meta == nil {
+		t.Fatalf("Meta == nil, want failure_class/failure_subtype")
+	}
+	if got, want := outcome.Meta["failure_class"], "transient_infra"; got != want {
+		t.Errorf("Meta[failure_class] = %v, want %q", got, want)
+	}
+	if got, want := outcome.Meta["failure_subtype"], "create_session_failed"; got != want {
+		t.Errorf("Meta[failure_subtype] = %v, want %q", got, want)
+	}
+
+	// Assertion 4: FailureReason mentions the underlying tmux error. The
+	// AC-6 spec accepts either the kilroy-side wrapper ("create tmux session")
+	// or the tmux-side message ("no server running"). At least one must
+	// appear so an operator triaging the outcome can chase the OS error.
+	hasMarker := strings.Contains(outcome.FailureReason, "create tmux session") ||
+		strings.Contains(outcome.FailureReason, "new-session") ||
+		strings.Contains(outcome.FailureReason, "tmux")
+	if !hasMarker {
+		t.Errorf("FailureReason = %q, want to mention underlying tmux error (e.g. 'create tmux session', 'new-session', or 'tmux')", outcome.FailureReason)
+	}
+
+	// Assertion 5: progress.ndjson contains the R8 telemetry event.
+	events := readProgressEvents(t, logsRoot)
+	var foundTelemetry bool
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "create_session_failed" {
+			foundTelemetry = true
+			break
+		}
+	}
+	if !foundTelemetry {
+		t.Errorf("progress.ndjson did not contain {event:tmux_paste_failure, subtype:create_session_failed}; got %d events: %+v", len(events), events)
+	}
+
+	// Assertion 6: No tmux session exists on the failing socket. CreateSession
+	// failed before any pane existed, so this is vacuously true — we still
+	// check explicitly to catch a regression where a partial-success leaked
+	// a pane. list-sessions against a socket that was never bootstrapped
+	// returns an error (e.g. "no server running"); the assertion is that the
+	// expected session name does NOT appear in stdout.
+	expectedSession := buildSessionName(runID, node.ID)
+	out, _ := exec.Command("tmux", "-u", "-L", failingSocket, "list-sessions", "-F", "#{session_name}").CombinedOutput()
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(line) == expectedSession {
+			t.Errorf("tmux session %q exists after CreateSession failure; expected no session to be leaked", expectedSession)
+		}
+	}
+}
