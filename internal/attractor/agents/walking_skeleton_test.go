@@ -580,3 +580,192 @@ func TestWalkingSkeleton_AC5c_StalePreExistingSession(t *testing.T) {
 	_ = exec.Command("tmux", "-u", "-L", testSocket,
 		"kill-session", "-t", staleSessionName).Run()
 }
+
+// TestWalkingSkeleton_AC5d_SlingTwiceSameNode is the AC-5d paired-
+// integration proof for step 02-46. It drives TWO SEQUENTIAL
+// `handler.Execute` calls against the SAME *model.Node (different runIDs,
+// different exec contexts, different worktrees) and proves each call
+// produces an independent, fully-isolated run.
+//
+// Why sequential (not concurrent): AC-5d is specifically the
+// "operator re-runs a bead they already slung" case. The acd-CLI-level
+// question of "should sling refuse to re-run a closed bead" is a CLI
+// policy decision (tracked under acd-city-9np). At the handler layer
+// (this test's scope), the only invariant is: two runs against the same
+// node must each produce a fully scoped, non-interfering result.
+//
+// Falsifiable witnesses per AC-5d:
+//  1. Both outcomes succeed (Status == StatusSuccess) — no interference
+//     from the first run leaking into the second.
+//  2. Distinct session names (buildSessionName(runID, nodeID) varies in
+//     runID, so the names differ) — proves the per-run scoping holds
+//     across re-runs of the same node.
+//  3. Distinct status.json sentinels at distinct worktree paths —
+//     proves KILROY_STAGE_STATUS_PATH was re-derived per-run, not cached
+//     from the first invocation.
+//  4. Both hello.txt marker files exist in their respective worktrees —
+//     proves the second run actually re-executed the agent (was not a
+//     no-op short-circuit because "this node already ran").
+//  5. Neither session leaks on the shared socket after both Executes —
+//     proves cleanup runs independently per Execute.
+//
+// Scope simplification (kilroy-only, mirrors steps 01-01 / 01-02 / 02-45):
+// no `acd sling` CLI, no dolt, no bd. The CLI-level
+// "refuse-to-re-run-closed-bead" policy is deferred to follow-up bead
+// acd-city-9np.
+//
+// Production-code scope per the prompt: NONE expected. The handler
+// already creates fresh sessions per (runID, nodeID); this test exists to
+// prove that property under the AC-5d "same node twice" condition. If a
+// production bug surfaces (e.g. handler caches state keyed only by
+// nodeID), fix minimally and document with a `fix(...)` commit citing
+// Step-ID 02-46.
+func TestWalkingSkeleton_AC5d_SlingTwiceSameNode(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+
+	// Avoid leakage from any ambient prompt-mode overrides.
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	// Install fake-claude binary on disk; both runs share it (PATH-level
+	// resource — per-run isolation comes from env + worktree, NOT binary).
+	scriptDir := t.TempDir()
+	fakeScriptPath := writeFakeClaudeFixture(t, scriptDir)
+	t.Setenv("ACD_SLING_FAKE_CLAUDE_MODE", "ready_then_write_success_writes_hello")
+
+	// Override claude template once; both runs share the registry.
+	reg := templates.DefaultRegistry()
+	claudeTmpl := reg.Get("claude")
+	if claudeTmpl == nil {
+		t.Fatalf("registry missing claude template")
+	}
+	claudeTmpl.Binary = fakeScriptPath
+	claudeTmpl.StartupTimeout = 5 * time.Second
+	reg.Register(*claudeTmpl)
+
+	// Fresh tmux server on the city socket.
+	_ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+	mgr := tmux.NewManager(testSocket)
+	t.Cleanup(func() { _ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run() })
+
+	// One handler instance, reused across both Executes — mirrors
+	// production where the engine reuses a single TmuxAgentHandler across
+	// repeated dispatches. Surfaces any per-handler caching bugs (e.g. a
+	// "seen this nodeID before" short-circuit).
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   5 * time.Second,
+	}
+
+	// ONE node, reused across both runs — this is the AC-5d stressor.
+	const twiceNodeID = "twice_node"
+	node := model.NewNode(twiceNodeID)
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt"] = "AC-5d sling-twice same node"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	type runSpec struct {
+		runID       string
+		logsRoot    string
+		worktreeDir string
+	}
+	specs := []runSpec{
+		{runID: "ac5d-first", logsRoot: t.TempDir(), worktreeDir: t.TempDir()},
+		{runID: "ac5d-second", logsRoot: t.TempDir(), worktreeDir: t.TempDir()},
+	}
+
+	// Sanity: distinct worktrees & logs across the two runs (otherwise the
+	// per-run sentinel/marker assertions are meaningless).
+	if specs[0].worktreeDir == specs[1].worktreeDir {
+		t.Fatalf("test bug: both runs share worktreeDir %q", specs[0].worktreeDir)
+	}
+	if specs[0].logsRoot == specs[1].logsRoot {
+		t.Fatalf("test bug: both runs share logsRoot %q", specs[0].logsRoot)
+	}
+
+	// Witness #2: pre-compute session names and confirm they differ.
+	sessionFirst := buildSessionName(specs[0].runID, twiceNodeID)
+	sessionSecond := buildSessionName(specs[1].runID, twiceNodeID)
+	if sessionFirst == sessionSecond {
+		t.Fatalf("buildSessionName collision across runIDs: %q == %q", sessionFirst, sessionSecond)
+	}
+
+	outcomes := make([]runtime.Outcome, len(specs))
+
+	for i, spec := range specs {
+		execCtx := &engine.Execution{
+			Graph:       model.NewGraph("test"),
+			Context:     runtime.NewContext(),
+			LogsRoot:    spec.logsRoot,
+			WorktreeDir: spec.worktreeDir,
+			Engine: &engine.Engine{
+				LogsRoot: spec.logsRoot,
+				Options:  engine.RunOptions{RunID: spec.runID},
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		outcome, err := handler.Execute(ctx, execCtx, node)
+		cancel()
+		if err != nil {
+			t.Fatalf("run %d (runID=%s): Execute returned error: %v", i, spec.runID, err)
+		}
+		outcomes[i] = outcome
+	}
+
+	// Witness #1: both runs succeeded.
+	for i, spec := range specs {
+		if outcomes[i].Status != runtime.StatusSuccess {
+			t.Fatalf("run %d (runID=%s): outcome.Status = %q, want StatusSuccess (reason: %s)",
+				i, spec.runID, outcomes[i].Status, outcomes[i].FailureReason)
+		}
+	}
+
+	// Witness #3: distinct status.json sentinels in distinct worktrees.
+	statusFirst := filepath.Join(specs[0].worktreeDir, "status.json")
+	statusSecond := filepath.Join(specs[1].worktreeDir, "status.json")
+	if statusFirst == statusSecond {
+		t.Fatalf("test bug: status paths collided: %s", statusFirst)
+	}
+	for _, sp := range []string{statusFirst, statusSecond} {
+		statusBytes, err := os.ReadFile(sp)
+		if err != nil {
+			t.Fatalf("read status.json at %s: %v", sp, err)
+		}
+		if got, want := strings.TrimSpace(string(statusBytes)), `{"status":"success"}`; got != want {
+			t.Errorf("status.json at %s = %q, want %q", sp, got, want)
+		}
+	}
+
+	// Witness #4: both hello.txt markers exist (second run actually
+	// re-executed the agent — not a no-op short-circuit).
+	for i, spec := range specs {
+		helloPath := filepath.Join(spec.worktreeDir, "hello.txt")
+		helloBytes, err := os.ReadFile(helloPath)
+		if err != nil {
+			t.Fatalf("run %d (runID=%s): read hello.txt at %s: %v", i, spec.runID, helloPath, err)
+		}
+		if !strings.Contains(string(helloBytes), "hello from fake-claude") {
+			t.Errorf("run %d (runID=%s): hello.txt content = %q, want to contain 'hello from fake-claude'",
+				i, spec.runID, string(helloBytes))
+		}
+	}
+
+	// Witness #5: neither session leaks.
+	assertSessionDestroyed(t, sessionFirst)
+	assertSessionDestroyed(t, sessionSecond)
+
+	// Defence-in-depth: no stray sessions on the socket at all.
+	out, _ := exec.Command("tmux", "-u", "-L", testSocket,
+		"list-sessions", "-F", "#{session_name}").CombinedOutput()
+	remaining := strings.TrimSpace(string(out))
+	if remaining != "" &&
+		!strings.Contains(remaining, "no server running") &&
+		!strings.Contains(remaining, "error connecting") {
+		t.Errorf("tmux sessions remain on socket %q after sequential Executes: %s",
+			testSocket, remaining)
+	}
+}
