@@ -23,6 +23,7 @@ type Template struct {
 	LogLocator      LogLocator      // fallback: finds the CLI tool's conversation log after execution
 	PromptMode      string          // how the prompt is delivered: "" or "arg" (CLI arg), "tmux_paste" (pasted into interactive TUI)
 	EnableReadyProbe bool           // when true, after WaitForReady the handler runs the ADR-0005 R6 REPL-readiness probe (Space+BSpace round-trip) before sending the real prompt
+	UIVersion       string          // ADR-0005 R2: pinned UI version string compared against `Binary --version` output; mismatch emits a warning (not a hard fail) so operators get early signal of UI drift
 }
 
 // LogLocator finds and parses the conversation log written by a CLI tool.
