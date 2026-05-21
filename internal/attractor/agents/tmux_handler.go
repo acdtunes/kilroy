@@ -1245,6 +1245,14 @@ func tryReadBeadStatus(beadID string) (string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), bdPollTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "bd", "show", id, "--json")
+	// WaitDelay caps how long cmd.Output() waits AFTER the context fires
+	// for the child's stdout/stderr pipes to close. Without it, a child
+	// that forked grandchildren (or shells that inherit pipes) can keep
+	// Output() blocked long past bdPollTimeout while waiting for I/O
+	// drain — turning the ~300ms bound into seconds. 50ms is large
+	// enough to let a normally-completed bd flush its JSON, small
+	// enough that a stuck child cannot derail the race-loop cadence.
+	cmd.WaitDelay = 50 * time.Millisecond
 	out, err := cmd.Output()
 	if err != nil {
 		// Includes context.DeadlineExceeded — bd took >bdPollTimeout.
