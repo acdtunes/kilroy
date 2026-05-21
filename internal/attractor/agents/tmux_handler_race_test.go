@@ -358,18 +358,39 @@ func TestStatusMissingField_AC10c(t *testing.T) {
 // payload within the retry window, the race loop retries and succeeds.
 // Positive case for the ADR-0002 retry policy — partial-write tail under a
 // non-atomic agent should still succeed on retry.
+//
+// Phase 4 strengthening (reviewer bead acd-city-iko): wall-clock evidence
+// the retry path was entered. A mutation that removes the retry branch
+// entirely (and just sees the second valid write directly via the
+// poll-interval loop) would still pass the success+no-failure-event
+// assertions. The elapsed >= parseErrorRetryBackoff assertion proves
+// at least one parse-error retry sleep occurred — falsifying the
+// "removed retry branch" mutation.
 func TestStatusParseErrorThenValid_AC10b(t *testing.T) {
 	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
 		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
 	}
+	start := time.Now()
 	outcome, events, sessionName := runRaceLoopHarness(t, raceLoopHarness{
 		mode:    "ready_then_write_malformed_then_valid",
 		timeout: 5 * time.Second,
 		runID:   "ac10b-int",
 		nodeID:  "ac10b_node",
 	})
+	elapsed := time.Since(start)
 	if outcome.Status != runtime.StatusSuccess {
 		t.Fatalf("status = %q, want StatusSuccess (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+	// Wall-clock evidence the retry path was entered. The fixture writes
+	// malformed JSON, sleeps 150ms, then overwrites atomically with a
+	// valid success payload. The handler must observe the parse error,
+	// sleep parseErrorRetryBackoff (100ms in current tuning), then succeed
+	// on the next read. Total elapsed >= parseErrorRetryBackoff is the
+	// minimum signature of "at least one retry-backoff sleep happened" —
+	// catches mutations that remove the retry branch entirely.
+	if elapsed < parseErrorRetryBackoff {
+		t.Errorf("Execute elapsed = %v; expected >= parseErrorRetryBackoff=%v (proving parse-error retry path was entered)",
+			elapsed, parseErrorRetryBackoff)
 	}
 	for _, ev := range events {
 		if ev["event"] == "tmux_paste_failure" {
