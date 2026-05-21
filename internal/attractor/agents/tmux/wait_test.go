@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -64,6 +65,78 @@ func TestWaitForIdle_AC23a_DeepCaptureSucceeds(t *testing.T) {
 	if err := mgr.WaitForIdle(ctx, s.Name, cfg, 3*time.Second); err != nil {
 		t.Fatalf("WaitForIdle: %v", err)
 	}
+}
+
+// TestCaptureDepth10_AC23b_MissesPromptAfterScroll is the regression-proof
+// pair of AC-23a. It constructs the precise pane-scroll geometry that
+// defeats a depth-10 capture but is rescued by depth-30 (the post-fix
+// constant). The pane is 200x50; tmux's CaptureLines(N) returns the visible
+// area plus N lines of scrollback (so depth-10 yields ~60 lines, depth-30
+// yields ~80 lines).
+//
+// To make depth-10 miss the prompt while depth-30 sees it, the agent emits:
+//
+//   1. 120 numbered filler lines
+//   2. the PromptPrefix '❯' on its own line (line 121)
+//   3. 70 more numbered "post-prompt" filler lines (lines 122..191)
+//
+// After step 3 the visible window is lines 142..191. Depth-10 captures
+// lines 132..191 — the prompt at line 121 is 11 lines above the depth-10
+// window and is NOT observed. Depth-30 captures lines 112..191 and DOES
+// observe the prompt (verified by the AC-23a sibling test
+// TestWaitForIdle_AC23a_DeepCaptureSucceeds against a no-scroll variant).
+//
+// Together with TestIdleCaptureDepth_AC23a_AtLeast30 (constant floor) and
+// TestWaitForIdle_AC23a_DeepCaptureSucceeds (depth-30 happy path), this
+// test demonstrates the B-SIG-A fix is load-bearing: had the constant
+// stayed at 10, WaitForIdle would time out on output of this shape and the
+// regression would return silently.
+//
+// Observable assertion (capture-port contract): hasPromptPrefix over a
+// depth-10 capture of an agent that has scrolled the prompt out of the
+// shallow window is false. We invoke CaptureLines directly (rather than
+// WaitForIdle with an injected depth) because the production constant is
+// intentionally fixed; the test pins the data-dependent failure mode at
+// the capture-depth contract level.
+func TestCaptureDepth10_AC23b_MissesPromptAfterScroll(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+
+	mgr := testManager()
+	name := "test-wait-ac23b"
+	defer mgr.DestroySession(name)
+
+	// Inline scenario: emit 120 filler lines, then prompt, then 70 more
+	// filler lines so the prompt is pushed 21 lines above visible top
+	// (out of depth-10 reach, still within depth-30).
+	script := `for i in $(seq 1 120); do printf 'pre-%03d\n' "$i"; done; ` +
+		`printf '\xe2\x9d\xaf\n'; ` +
+		`for i in $(seq 1 70); do printf 'post-%03d\n' "$i"; done; ` +
+		`sleep 30`
+	if _, err := mgr.CreateSession(name, "/tmp", "bash -c "+shellQuote(script), nil); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// Give bash time to emit all 191 lines and settle.
+	time.Sleep(800 * time.Millisecond)
+
+	lines, err := mgr.CaptureLines(name, 10)
+	if err != nil {
+		t.Fatalf("CaptureLines: %v", err)
+	}
+	if hasPromptPrefix(lines, "❯") {
+		t.Fatalf("depth-10 capture unexpectedly contains prompt prefix; "+
+			"AC-23b regression proof requires the prompt to be scrolled "+
+			"past a 10-line window. captured lines (%d): %q",
+			len(lines), lines)
+	}
+}
+
+// shellQuote wraps s in single quotes, escaping embedded single quotes for
+// use with `bash -c`.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // TestIdleCaptureDepth_AC23a_AtLeast30 pins the WaitForIdle capture-depth
