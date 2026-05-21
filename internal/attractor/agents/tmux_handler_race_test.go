@@ -131,6 +131,48 @@ func assertSessionDestroyed(t *testing.T, sessionName string) {
 	}
 }
 
+// TestStatusParseError_AC10 exercises step 02-27 AC-10: persistently
+// malformed JSON in the sentinel. Race loop reads, retries after ~100ms
+// (ADR-0002 atomic-write protocol), still parse-error, classifies
+// deterministic / status_parse_error. Wall-clock evidence (>= 100ms)
+// proves the retry path was entered (A-C3/B-CRIT-4 resolution).
+func TestStatusParseError_AC10(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	start := time.Now()
+	outcome, events, sessionName := runRaceLoopHarness(t, raceLoopHarness{
+		mode:    "ready_then_write_malformed_persistent",
+		timeout: 5 * time.Second,
+		runID:   "ac10-int",
+		nodeID:  "ac10_node",
+	})
+	elapsed := time.Since(start)
+	if outcome.Status != runtime.StatusFail {
+		t.Fatalf("status = %q, want StatusFail (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+	if got, want := outcome.Meta["failure_class"], "deterministic"; got != want {
+		t.Errorf("Meta[failure_class] = %v, want %q", got, want)
+	}
+	if got, want := outcome.Meta["failure_subtype"], "status_parse_error"; got != want {
+		t.Errorf("Meta[failure_subtype] = %v, want %q", got, want)
+	}
+	if elapsed < 100*time.Millisecond {
+		t.Errorf("Execute elapsed = %v; expected >= 100ms (proving retry backoff fired)", elapsed)
+	}
+	var found bool
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "status_parse_error" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("progress.ndjson missing {event:tmux_paste_failure, subtype:status_parse_error}; got %d events", len(events))
+	}
+	assertSessionDestroyed(t, sessionName)
+}
+
 // TestOverallTimeout_AC11 exercises step 02-26 AC-11: when the agent stays
 // busy (busy indicator on every poll → idle detector cannot latch) and the
 // overall handler deadline fires while the pane is still alive, the race

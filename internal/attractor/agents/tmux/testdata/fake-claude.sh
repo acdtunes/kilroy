@@ -225,6 +225,19 @@ case "$mode" in
       sleep 0.2
     done ;;
 
+  ready_then_write_malformed_persistent)
+    # AC-10 status_parse_error persistent — prints PromptPrefix, writes
+    # unparseable JSON to KILROY_STAGE_STATUS_PATH, then idles forever. The
+    # handler must observe the malformed file, retry after a brief delay
+    # (ADR-0002 100ms retry), still fail to parse, and classify as
+    # deterministic / status_parse_error.
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b\n' "${promptPrefix}" > /dev/tty
+    if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+      printf '%s' '{unparseable' > "${KILROY_STAGE_STATUS_PATH}"
+    fi
+    while true; do sleep 1; done ;;
+
   *)
     printf 'fake-claude: unknown mode=%s\n' "$mode" >&2
     exit 99 ;;
