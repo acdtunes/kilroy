@@ -131,6 +131,39 @@ func assertSessionDestroyed(t *testing.T, sessionName string) {
 	}
 }
 
+// TestStatusFailNoReason_AC10e exercises step 02-31 AC-10e: agent-reported
+// fail with no failure_reason field. Outcome.Status=Fail; class=deterministic
+// (default per ADR-0004); FailureReason synthesized; NO tmux_paste_failure
+// event (agent-reported fail is not a mechanism failure — it flows through
+// Outcome.Status only). B-CRIT-5/SIG-C: agent-reported-fail mapping.
+func TestStatusFailNoReason_AC10e(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	outcome, events, sessionName := runRaceLoopHarness(t, raceLoopHarness{
+		mode:    "ready_then_write_fail_no_reason",
+		timeout: 5 * time.Second,
+		runID:   "ac10e-int",
+		nodeID:  "ac10e_node",
+	})
+	if outcome.Status != runtime.StatusFail {
+		t.Fatalf("status = %q, want StatusFail (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+	if got, want := outcome.Meta["failure_class"], "deterministic"; got != want {
+		t.Errorf("Meta[failure_class] = %v, want %q", got, want)
+	}
+	if strings.TrimSpace(outcome.FailureReason) == "" {
+		t.Errorf("FailureReason empty; want non-empty referring to agent fail")
+	}
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" {
+			t.Errorf("agent-reported fail must NOT emit tmux_paste_failure event; found %+v", ev)
+			break
+		}
+	}
+	assertSessionDestroyed(t, sessionName)
+}
+
 // TestStatusInvalidEnum_AC10d exercises step 02-30 AC-10d: the sentinel
 // parses with a non-empty "status" field but the value is not in the
 // recognized enum {success, fail, failure}. Classification: deterministic /
