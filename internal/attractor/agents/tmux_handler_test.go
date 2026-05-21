@@ -1894,3 +1894,92 @@ func TestReadyTimeout_AC7_TransientInfra(t *testing.T) {
 		}
 	}
 }
+
+// TestREPLReadyProbe_AC15_Positive — paired integration for ADR-0005 R6 positive case.
+// SKIPPED pending full tmux_paste branch wiring (steps 02-21+ WaitForReady +
+// SendInputBracketed + status-file race). When upstream lands, remove t.Skip
+// and this test should pass unchanged.
+func TestREPLReadyProbe_AC15_Positive(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	t.Skip("blocked on steps 02-21+ (WaitForReady + SendInputBracketed + status-file race in tmux_paste branch); the probe call site does not exist yet")
+
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	scriptDir := t.TempDir()
+	src := filepath.Join("tmux", "testdata", "fake-claude.sh")
+	srcBytes, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read fake-claude.sh fixture: %v", err)
+	}
+	dst := filepath.Join(scriptDir, "claude")
+	if err := os.WriteFile(dst, srcBytes, 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+	t.Setenv("ACD_SLING_FAKE_CLAUDE_MODE", "ready_then_echo_correct")
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+origPath)
+
+	reg := templates.DefaultRegistry()
+	claudeTmpl := templates.Claude()
+	claudeTmpl.EnableReadyProbe = true
+	reg.Register(claudeTmpl)
+
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	const promptFirstLine = "AC-15 probe positive marker"
+	node := model.NewNode("ac15_int_node")
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt"] = promptFirstLine + "\nrest of prompt"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			LogsRoot: logsRoot,
+			Options:  engine.RunOptions{RunID: "ac15-int"},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	if outcome.Status != runtime.StatusSuccess {
+		t.Fatalf("status = %q, want StatusSuccess (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+
+	respPath := filepath.Join(logsRoot, "ac15_int_node", "response.md")
+	respBytes, err := os.ReadFile(respPath)
+	if err != nil {
+		t.Fatalf("read response.md: %v", err)
+	}
+	if !strings.Contains(string(respBytes), promptFirstLine) {
+		t.Errorf("response.md = %q, want to contain composed-prompt first line %q", string(respBytes), promptFirstLine)
+	}
+
+	if outcome.Meta != nil {
+		if got := outcome.Meta["failure_subtype"]; got == "unknown_repl_state" {
+			t.Errorf("Meta[failure_subtype] = %q, MUST NOT be unknown_repl_state on positive probe (AC-15)", got)
+		}
+	}
+}
