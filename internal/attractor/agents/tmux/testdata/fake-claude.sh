@@ -178,6 +178,19 @@ case "$mode" in
     sleep 0.5
     exit 7 ;;
 
+  ready_then_exit_zero_no_status)
+    # AC-8b pane_exit_pre_status (ADR-0004 row → deterministic).
+    # Distinguishable from AC-8 (ready_then_exit_nonzero) by exit code: clean
+    # exit (0) WITHOUT having written KILROY_STAGE_STATUS_PATH. A real CLI
+    # could hit this path after e.g. printing a "usage" banner and exiting
+    # silently — handler must NOT treat that as success just because the exit
+    # code is zero; absence of the status sentinel is the failure signal.
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b \n' "${promptPrefix}" > /dev/tty
+    sleep 0.5
+    # Explicitly do NOT write KILROY_STAGE_STATUS_PATH.
+    exit 0 ;;
+
   emit_120_lines_then_prompt)
     # AC-23a B-SIG-6 — print 120 unique output lines, then PromptPrefix, then idle.
     # Tests WaitForIdle capture depth: with depth 10 the prompt scrolls off; depth >= 30 sees it.

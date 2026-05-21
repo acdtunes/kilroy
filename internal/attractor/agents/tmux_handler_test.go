@@ -2479,3 +2479,171 @@ func TestPaneExitNonZero_AC8_Deterministic(t *testing.T) {
 		}
 	}
 }
+
+// writeFakeClaudeReadyThenExitNonZero installs the testdata/fake-claude.sh
+// fixture under the name "claude" in dir, returning the script path. The
+// fixture's "ready_then_exit_nonzero" mode (selected via
+// ACD_SLING_FAKE_CLAUDE_MODE) prints the PromptPrefix '❯' so WaitForReady
+// passes, then exits 7 within ~0.5s — exercising the pane-exit watch window
+// that classifies pane_exit_nonzero → deterministic (ADR-0004).
+func writeFakeClaudeReadyThenExitNonZero(t *testing.T, dir string) string {
+	t.Helper()
+	src := filepath.Join("tmux", "testdata", "fake-claude.sh")
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read fake-claude.sh fixture: %v", err)
+	}
+	script := filepath.Join(dir, "claude")
+	if err := os.WriteFile(script, data, 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+	return script
+}
+
+// writeFakeClaudeReadyThenExitZeroNoStatus installs the testdata/fake-claude.sh
+// fixture under the name "claude" in dir, returning the script path. The
+// fixture's "ready_then_exit_zero_no_status" mode (selected via
+// ACD_SLING_FAKE_CLAUDE_MODE) prints the PromptPrefix '❯' so WaitForReady
+// passes, then exits 0 within ~0.5s WITHOUT writing KILROY_STAGE_STATUS_PATH.
+// The handler MUST distinguish this from genuine success (which would have
+// produced a status.json sentinel) and classify it as pane_exit_pre_status →
+// deterministic (ADR-0004) — exit code 0 alone is not proof of success.
+func writeFakeClaudeReadyThenExitZeroNoStatus(t *testing.T, dir string) string {
+	t.Helper()
+	src := filepath.Join("tmux", "testdata", "fake-claude.sh")
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read fake-claude.sh fixture: %v", err)
+	}
+	script := filepath.Join(dir, "claude")
+	if err := os.WriteFile(script, data, 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+	return script
+}
+
+// Scenario (AC-8b): given a real tmux server, a fake claude on PATH running
+// the `ready_then_exit_zero_no_status` mode (prints '❯' then exits 0 WITHOUT
+// writing KILROY_STAGE_STATUS_PATH), the registry's default claude template
+// (PromptPrefix='❯', PromptMode='tmux_paste'), and the post-WaitForReady
+// pane-health check, invoking TmuxAgentHandler.Execute MUST produce an
+// Outcome carrying the deterministic failure-class contract:
+//
+//  1. Outcome.Status == StatusFail
+//  2. Meta["failure_class"] == "deterministic"
+//  3. Meta["failure_subtype"] == "pane_exit_pre_status"
+//  4. progress.ndjson contains {"event":"tmux_paste_failure",
+//     "subtype":"pane_exit_pre_status", ...} (ADR-0005 R8 telemetry)
+//  5. No tmux session with this run's name exists on the test socket
+//     (handler MUST DestroySession on the pane-exit path — no leaks)
+//
+// Production justification: a TUI that prints its prompt then quietly exits 0
+// without producing the status sentinel is NOT success. Treating exit code 0
+// as success here would mask broken providers that bail out silently (e.g.
+// after detecting no TTY, missing config, or printing a help banner) and let
+// the engine advance past stages that produced no real output. The
+// distinguishing signal vs AC-8 (pane_exit_nonzero) is the exit code: AC-8
+// crashes with nonzero, AC-8b exits cleanly — both fail the same row's
+// pre-status-sentinel guard, but with different subtypes so operators can
+// triage cleanly.
+func TestPaneExitPreStatus_AC8b_Deterministic(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+
+	// Rung 1 of the PromptMode ladder must not win.
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	scriptDir := t.TempDir()
+	fakeScriptPath := writeFakeClaudeReadyThenExitZeroNoStatus(t, scriptDir)
+	t.Setenv("ACD_SLING_FAKE_CLAUDE_MODE", "ready_then_exit_zero_no_status")
+
+	reg := templates.DefaultRegistry()
+	claudeTmpl := reg.Get("claude")
+	if claudeTmpl == nil {
+		t.Fatalf("registry missing claude template")
+	}
+	claudeTmpl.Binary = fakeScriptPath
+	claudeTmpl.StartupTimeout = 5 * time.Second
+	reg.Register(*claudeTmpl)
+
+	_ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	node := model.NewNode("ac8b_int_node")
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt"] = "pane exits 0 before status — handler must NOT count as success"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	const runID = "ac8b-int"
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			LogsRoot: logsRoot,
+			Options:  engine.RunOptions{RunID: runID},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	// Assertion 1: Status is fail (NOT success — clean exit without sentinel
+	// is the whole point of this AC).
+	if outcome.Status != runtime.StatusFail {
+		t.Fatalf("status = %q, want StatusFail (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+
+	// Assertions 2 & 3: Meta carries the deterministic contract with the
+	// pane_exit_pre_status subtype (distinct from AC-8's pane_exit_nonzero).
+	if outcome.Meta == nil {
+		t.Fatalf("Meta == nil, want failure_class/failure_subtype")
+	}
+	if got, want := outcome.Meta["failure_class"], "deterministic"; got != want {
+		t.Errorf("Meta[failure_class] = %v, want %q", got, want)
+	}
+	if got, want := outcome.Meta["failure_subtype"], "pane_exit_pre_status"; got != want {
+		t.Errorf("Meta[failure_subtype] = %v, want %q", got, want)
+	}
+
+	// Assertion 4: progress.ndjson contains the R8 telemetry event with the
+	// correct subtype.
+	events := readProgressEvents(t, logsRoot)
+	var foundTelemetry bool
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "pane_exit_pre_status" {
+			foundTelemetry = true
+			break
+		}
+	}
+	if !foundTelemetry {
+		t.Errorf("progress.ndjson did not contain {event:tmux_paste_failure, subtype:pane_exit_pre_status}; got %d events: %+v", len(events), events)
+	}
+
+	// Assertion 5: handler MUST destroy the tmux session it created.
+	expectedSession := buildSessionName(runID, node.ID)
+	out, _ := exec.Command("tmux", "-u", "-L", testSocket, "list-sessions", "-F", "#{session_name}").CombinedOutput()
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(line) == expectedSession {
+			t.Errorf("tmux session %q exists after pane_exit_pre_status; expected handler to destroy session on pane-exit path", expectedSession)
+		}
+	}
+}

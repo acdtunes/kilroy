@@ -209,33 +209,47 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 		}
 		if paneDead {
 			exitCode := h.Tmux.PaneExitStatus(sessionName)
+			// Branch on exit code to distinguish two deterministic failures
+			// classified by ADR-0004 with distinct subtypes for operator
+			// triage:
+			//   - exitCode > 0  → pane_exit_nonzero  (AC-8:  crashed)
+			//   - exitCode == 0 → pane_exit_pre_status (AC-8b: clean exit
+			//                     without writing the status sentinel).
+			// Both fail the same row's pre-status-sentinel guard — a TUI
+			// that prints its prompt then exits without producing
+			// KILROY_STAGE_STATUS_PATH is NOT success, regardless of exit
+			// code. Distinguishing the subtypes lets operators tell a
+			// crashing provider from one that bailed silently (no TTY,
+			// missing config, help banner, etc.).
+			subtype := "pane_exit_pre_status"
 			if exitCode > 0 {
-				failureReason := fmt.Sprintf("pane process exited with code %d before status sentinel (tool %q)", exitCode, toolName)
-				if exec != nil && exec.Engine != nil {
-					exec.Engine.AppendProgress(map[string]any{
-						"event":     "tmux_paste_failure",
-						"subtype":   "pane_exit_nonzero",
-						"node_id":   node.ID,
-						"tool":      toolName,
-						"session":   sessionName,
-						"exit_code": exitCode,
-					})
-				}
-				_ = h.Tmux.DestroySession(sessionName)
-				return runtime.Outcome{
-					Status:        runtime.StatusFail,
-					FailureReason: failureReason,
-					Meta: map[string]any{
-						"failure_class":   "deterministic",
-						"failure_subtype": "pane_exit_nonzero",
-						"exit_code":       exitCode,
-					},
-					ContextUpdates: map[string]any{
-						"failure_class": "deterministic",
-						"last_stage":    node.ID,
-					},
-				}, nil
+				subtype = "pane_exit_nonzero"
 			}
+			failureReason := fmt.Sprintf("pane process exited with code %d before status sentinel (tool %q)", exitCode, toolName)
+			if exec != nil && exec.Engine != nil {
+				exec.Engine.AppendProgress(map[string]any{
+					"event":     "tmux_paste_failure",
+					"subtype":   subtype,
+					"node_id":   node.ID,
+					"tool":      toolName,
+					"session":   sessionName,
+					"exit_code": exitCode,
+				})
+			}
+			_ = h.Tmux.DestroySession(sessionName)
+			return runtime.Outcome{
+				Status:        runtime.StatusFail,
+				FailureReason: failureReason,
+				Meta: map[string]any{
+					"failure_class":   "deterministic",
+					"failure_subtype": subtype,
+					"exit_code":       exitCode,
+				},
+				ContextUpdates: map[string]any{
+					"failure_class": "deterministic",
+					"last_stage":    node.ID,
+				},
+			}, nil
 		}
 		// No pane-exit race observed. The rest of the tmux_paste pipeline
 		// (SendInputBracketed, waitForStatusFile, cleanup) lands in steps
