@@ -338,6 +338,30 @@ case "$mode" in
     fi
     while true; do sleep 1; done ;;
 
+  ready_then_write_success_writes_marker)
+    # AC-5 two concurrent slings (step 01-02) — per-node marker proof.
+    # Prints PromptPrefix so WaitForReady passes, writes a marker file named
+    # marker-<KILROY_NODE_ID>.txt into the worktree (the tmux session's
+    # working directory == dirname of KILROY_STAGE_STATUS_PATH) whose CONTENT
+    # is the node ID itself, then writes the success sentinel atomically and
+    # idles. Two concurrent invocations with distinct KILROY_NODE_ID values
+    # produce two distinct marker files with distinct contents — the
+    # falsifiable witness that the per-execution session isolation is real
+    # (worktrees, env, and on-disk effects do not bleed across runs).
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b\n' "${promptPrefix}" > /dev/tty
+    markerDir="."
+    if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+      markerDir="$(dirname "${KILROY_STAGE_STATUS_PATH}")"
+    fi
+    nodeID="${KILROY_NODE_ID:-unknown_node}"
+    printf '%s' "${nodeID}" > "${markerDir}/marker-${nodeID}.txt"
+    if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+      printf '%s' '{"status":"success"}' > "${KILROY_STAGE_STATUS_PATH}.tmp"
+      mv "${KILROY_STAGE_STATUS_PATH}.tmp" "${KILROY_STAGE_STATUS_PATH}"
+    fi
+    while true; do sleep 1; done ;;
+
   ready_then_write_success_to_fallback_path)
     # AC-12b fallback path success — write success status to
     # KILROY_STAGE_STATUS_FALLBACK_PATH only (primary stays absent). Handler

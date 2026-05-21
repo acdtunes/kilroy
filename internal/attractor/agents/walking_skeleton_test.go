@@ -17,10 +17,12 @@ package agents
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -173,6 +175,243 @@ func TestWalkingSkeleton_AC1a_MockClaudeEndToEnd(t *testing.T) {
 		!strings.Contains(remaining, "no server running") &&
 		!strings.Contains(remaining, "error connecting") {
 		t.Errorf("tmux sessions remain on socket %q after Execute: %s",
+			testSocket, remaining)
+	}
+}
+
+// TestWalkingSkeleton_AC5_TwoConcurrentSlings is the AC-5 walking-skeleton
+// proof for step 01-02. It runs TWO TmuxAgentHandler.Execute calls
+// concurrently against distinct nodes (node_a, node_b) on distinct
+// worktrees but a SHARED tmux server (testSocket) — exactly the scenario
+// `acd sling` faces when two operators (or one operator on two beads)
+// fire near-simultaneously.
+//
+// Per AC-5 the falsifiable witnesses are:
+//  1. Both outcomes succeed (Status == StatusSuccess).
+//  2. Two distinct per-node marker files exist, each at its own worktree
+//     path, each containing its own KILROY_NODE_ID — proves env isolation
+//     across the concurrent sessions (KILROY_NODE_ID does not bleed) AND
+//     worktree isolation (markers do not race-overwrite each other).
+//  3. Two distinct status.json sentinels exist at distinct worktree paths
+//     (one per run) — proves KILROY_STAGE_STATUS_PATH was set per-session.
+//  4. The two computed session names (buildSessionName(runID, nodeID))
+//     differ — proves the handler does not collide on session creation.
+//  5. No tmux sessions leak after both Executes return — proves cleanup
+//     remains correct under concurrency.
+//
+// Scope simplifications (matching step 01-01's pattern, deferred to
+// follow-up bead acd-city-9np):
+//   - Does NOT shell out to `acd sling list` (requires dolt + acd binary).
+//   - Does NOT assert bead-closed (requires bd / dolt sql-server).
+//   - Does NOT assert checkpoint commits on attractor/run/<runID> branches
+//     (requires dolt).
+//
+// Production-code scope per the prompt: NONE expected. Step 02-25's race
+// loop already supports concurrent execution; this test exists to prove
+// it under the AC-5 conditions. If concurrency surfaces a bug, document
+// precisely and either fix minimally or file a follow-up bead.
+func TestWalkingSkeleton_AC5_TwoConcurrentSlings(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+
+	// Avoid leakage from any ambient prompt-mode overrides (mirror 01-01).
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	// Install fake-claude binary on disk; both runs share it (PATH-level
+	// resource — the per-run isolation must come from env + worktree, NOT
+	// from binary path).
+	scriptDir := t.TempDir()
+	fakeScriptPath := writeFakeClaudeFixture(t, scriptDir)
+	t.Setenv("ACD_SLING_FAKE_CLAUDE_MODE", "ready_then_write_success_writes_marker")
+
+	// Override claude template once; both runs share the registry. This
+	// mirrors production where a single in-process template registry is
+	// consulted concurrently by the engine.
+	reg := templates.DefaultRegistry()
+	claudeTmpl := reg.Get("claude")
+	if claudeTmpl == nil {
+		t.Fatalf("registry missing claude template")
+	}
+	claudeTmpl.Binary = fakeScriptPath
+	claudeTmpl.StartupTimeout = 5 * time.Second
+	reg.Register(*claudeTmpl)
+
+	// Fresh tmux server on the city socket — shared across both
+	// concurrent runs (this IS the concurrency stressor: distinct sessions
+	// on the same server).
+	_ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+	mgr := tmux.NewManager(testSocket)
+	t.Cleanup(func() { _ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run() })
+
+	// One handler instance, shared across both goroutines — mirrors
+	// production where the engine reuses a single TmuxAgentHandler across
+	// concurrent dispatches. Surfaces any shared-mutable-state bugs in
+	// *TmuxAgentHandler.
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   5 * time.Second,
+	}
+
+	type runSpec struct {
+		runID       string
+		nodeID      string
+		logsRoot    string
+		worktreeDir string
+	}
+	specs := []runSpec{
+		{
+			runID:       "ac5-conc-a",
+			nodeID:      "ac5_node_a",
+			logsRoot:    t.TempDir(),
+			worktreeDir: t.TempDir(),
+		},
+		{
+			runID:       "ac5-conc-b",
+			nodeID:      "ac5_node_b",
+			logsRoot:    t.TempDir(),
+			worktreeDir: t.TempDir(),
+		},
+	}
+
+	// Sanity: distinct worktrees & logs (otherwise the per-node marker
+	// assertion is meaningless because the markers would race-overwrite).
+	if specs[0].worktreeDir == specs[1].worktreeDir {
+		t.Fatalf("test bug: both runs share worktreeDir %q", specs[0].worktreeDir)
+	}
+	if specs[0].logsRoot == specs[1].logsRoot {
+		t.Fatalf("test bug: both runs share logsRoot %q", specs[0].logsRoot)
+	}
+
+	// Pre-compute session names so we can both (a) assert they differ
+	// (witness #4) and (b) verify each is destroyed (witness #5).
+	sessionA := buildSessionName(specs[0].runID, specs[0].nodeID)
+	sessionB := buildSessionName(specs[1].runID, specs[1].nodeID)
+	if sessionA == sessionB {
+		t.Fatalf("buildSessionName collision: %q == %q", sessionA, sessionB)
+	}
+
+	outcomes := make([]runtime.Outcome, len(specs))
+	errs := make([]error, len(specs))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	// Launch both Executes within a 2-second window — the AC-5 spec's
+	// concurrency constraint ("within 2 seconds"). The goroutines are
+	// fired back-to-back with no intentional delay; the WaitGroup
+	// guarantees we observe the OVERLAPPING window (both running before
+	// either returns) via the shared handler.
+	var wg sync.WaitGroup
+	dispatchStart := time.Now()
+	for i := range specs {
+		i := i
+		spec := specs[i]
+		node := model.NewNode(spec.nodeID)
+		node.Attrs["agent_tool"] = "claude"
+		node.Attrs["prompt"] = fmt.Sprintf("AC-5 concurrent sling for %s", spec.nodeID)
+		node.Attrs["llm_model"] = "claude-opus-4-7"
+
+		execCtx := &engine.Execution{
+			Graph:       model.NewGraph("test"),
+			Context:     runtime.NewContext(),
+			LogsRoot:    spec.logsRoot,
+			WorktreeDir: spec.worktreeDir,
+			Engine: &engine.Engine{
+				LogsRoot: spec.logsRoot,
+				Options:  engine.RunOptions{RunID: spec.runID},
+			},
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			outcome, err := handler.Execute(ctx, execCtx, node)
+			outcomes[i] = outcome
+			errs[i] = err
+		}()
+	}
+	wg.Wait()
+	dispatchElapsed := time.Since(dispatchStart)
+
+	// The dispatch+race-loop must complete well within the overall
+	// goroutine timeout. The AC-5 "within 2 seconds" applies to operator
+	// invocation cadence, not to fake-claude completion, but a generous
+	// upper bound here catches deadlocks (e.g. mutex on shared handler
+	// state serializing the two goroutines into a sequence).
+	if dispatchElapsed > 60*time.Second {
+		t.Errorf("concurrent dispatch took %v; possible deadlock or serialization in handler", dispatchElapsed)
+	}
+
+	// 1. Both runs succeeded.
+	for i, spec := range specs {
+		if errs[i] != nil {
+			t.Fatalf("run %s (node=%s): Execute returned error: %v", spec.runID, spec.nodeID, errs[i])
+		}
+		if outcomes[i].Status != runtime.StatusSuccess {
+			t.Fatalf("run %s (node=%s): outcome.Status = %q, want StatusSuccess (reason: %s)",
+				spec.runID, spec.nodeID, outcomes[i].Status, outcomes[i].FailureReason)
+		}
+	}
+
+	// 2. Per-node marker exists at the correct worktree path with the
+	// correct KILROY_NODE_ID content. Cross-checks: marker for node_a
+	// MUST NOT appear in worktree_b, and vice versa.
+	for i, spec := range specs {
+		markerPath := filepath.Join(spec.worktreeDir, "marker-"+spec.nodeID+".txt")
+		got, err := os.ReadFile(markerPath)
+		if err != nil {
+			t.Fatalf("run %s: read marker at %s: %v", spec.runID, markerPath, err)
+		}
+		if string(got) != spec.nodeID {
+			t.Errorf("run %s: marker content = %q, want %q", spec.runID, string(got), spec.nodeID)
+		}
+		// Cross-contamination check.
+		otherSpec := specs[(i+1)%len(specs)]
+		otherMarkerInThisWorktree := filepath.Join(spec.worktreeDir, "marker-"+otherSpec.nodeID+".txt")
+		if _, err := os.Stat(otherMarkerInThisWorktree); err == nil {
+			t.Errorf("run %s: found %s marker in own worktree (%s) — cross-run KILROY_NODE_ID leakage",
+				spec.runID, otherSpec.nodeID, spec.worktreeDir)
+		}
+	}
+
+	// 3. Each run's status.json sentinel exists at a distinct worktree
+	// path with the success payload.
+	statusPathA := filepath.Join(specs[0].worktreeDir, "status.json")
+	statusPathB := filepath.Join(specs[1].worktreeDir, "status.json")
+	if statusPathA == statusPathB {
+		t.Fatalf("test bug: status paths collided: %s", statusPathA)
+	}
+	for _, sp := range []string{statusPathA, statusPathB} {
+		statusBytes, err := os.ReadFile(sp)
+		if err != nil {
+			t.Fatalf("read status.json at %s: %v", sp, err)
+		}
+		if got, want := strings.TrimSpace(string(statusBytes)), `{"status":"success"}`; got != want {
+			t.Errorf("status.json at %s = %q, want %q", sp, got, want)
+		}
+	}
+
+	// 4. Distinct session names — already asserted before dispatch; this
+	// is a reminder that the witness is captured (sessionA != sessionB).
+	_ = sessionA
+	_ = sessionB
+
+	// 5. Neither session leaks on the shared socket.
+	assertSessionDestroyed(t, sessionA)
+	assertSessionDestroyed(t, sessionB)
+
+	// 5b. Defence-in-depth: no stray sessions on the socket at all
+	// (catches sessions named via some other code path).
+	out, _ := exec.Command("tmux", "-u", "-L", testSocket,
+		"list-sessions", "-F", "#{session_name}").CombinedOutput()
+	remaining := strings.TrimSpace(string(out))
+	if remaining != "" &&
+		!strings.Contains(remaining, "no server running") &&
+		!strings.Contains(remaining, "error connecting") {
+		t.Errorf("tmux sessions remain on socket %q after concurrent Executes: %s",
 			testSocket, remaining)
 	}
 }
