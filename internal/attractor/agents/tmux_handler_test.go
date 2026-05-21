@@ -170,6 +170,142 @@ func TestResolveEffectivePromptMode_AC19b_AllEmpty(t *testing.T) {
 	}
 }
 
+// writeFakeClaudeEchoArgvThenReady creates a bash script that simulates the
+// fake-claude `echo_argv_then_ready` mode used by AC-14a-int: echoes argv
+// (prefixed with [claude]) to stdout, prints the prompt prefix, writes a
+// success status payload to $KILROY_STAGE_STATUS_PATH, then exits 0.
+//
+// The script also handles `claude --version` (R2 UIVersion probe) returning
+// a deterministic string so test setup does not require an external binary.
+func writeFakeClaudeEchoArgvThenReady(t *testing.T, dir string) string {
+	t.Helper()
+	script := filepath.Join(dir, "claude")
+	content := `#!/bin/bash
+# Fake claude binary: echo_argv_then_ready mode (AC-14a-int).
+set -u
+if [[ "${1:-}" == "--version" ]]; then
+  printf '%s\n' "${FAKE_CLAUDE_VERSION_STRING:-claude-code-fake}"
+  exit 0
+fi
+printf '[claude] %s\n' "$*"
+printf '\xe2\x9d\xaf '
+if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
+  printf '%s' '{"status":"success"}' > "${KILROY_STAGE_STATUS_PATH}.tmp"
+  mv "${KILROY_STAGE_STATUS_PATH}.tmp" "${KILROY_STAGE_STATUS_PATH}"
+fi
+exit 0
+`
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+	return script
+}
+
+// TestTmuxPaste_AC14aInt_BuildArgsThroughDispatchPort is the paired-integration
+// counterpart of AC-14a (B-CRIT-9): the pure BuildArgs unit test pins the flag
+// shape, this integration test exercises the same logic end-to-end through
+// the driving port `TmuxAgentHandler.Execute` with real tmux and a fake claude
+// binary that echoes its argv.
+//
+// Scenario: given a kilroy node with agent_tool="claude" and the claude
+// template's default PromptMode="tmux_paste", invoking the handler MUST cause
+// claude to be spawned with argv containing --dangerously-skip-permissions and
+// --model <id>, and NOT containing --bare / --print / --output-format /
+// --verbose. Outcome.Status MUST be StatusSuccess.
+//
+// Currently SKIPPED: the dispatch path in tmux_handler.go that branches on
+// tmpl.PromptMode (e.g. starting claude interactively + pasting prompt via
+// tmux paste-buffer + suppressing the `> agent_output.jsonl 2>&1` redirect
+// that hides argv from the pane) lands in step 02-19. Until then this test
+// cannot fully assert "pane content contains [claude] marker" because the
+// StructuredOutput redirect captures stdout to a file rather than the pane,
+// and the response.md extraction path expects JSONL it cannot parse.
+//
+// Skip removal: when step 02-19 lands, remove the t.Skip call below and the
+// test should pass without further modification.
+func TestTmuxPaste_AC14aInt_BuildArgsThroughDispatchPort(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+	t.Skip("blocked on step 02-19: tmux_paste dispatch path in TmuxAgentHandler.Execute not yet implemented (B-CRIT-9 paired integration)")
+
+	// Set up a fake claude on PATH so the registry-default Claude() template
+	// (Binary: "claude") resolves to our script.
+	scriptDir := t.TempDir()
+	_ = writeFakeClaudeEchoArgvThenReady(t, scriptDir)
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+origPath)
+
+	// Use the registry's default Claude template (PromptMode="tmux_paste").
+	reg := templates.DefaultRegistry()
+
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	node := model.NewNode("ac14a_int_node")
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt"] = "summarize the worktree"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			Options: engine.RunOptions{RunID: "ac14a-int"},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if outcome.Status != runtime.StatusSuccess {
+		t.Fatalf("status = %q, want success (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+
+	// Pane content (or response.md, when dispatch lands and routes argv echo
+	// to the pane) must reflect the argv the handler passed to claude.
+	respPath := filepath.Join(logsRoot, "ac14a_int_node", "response.md")
+	respBytes, err := os.ReadFile(respPath)
+	if err != nil {
+		t.Fatalf("read response.md: %v", err)
+	}
+	resp := string(respBytes)
+
+	// Must contain the [claude] marker the fake binary prepends to its argv echo.
+	if !strings.Contains(resp, "[claude]") {
+		t.Errorf("response = %q, want to contain [claude] argv marker", resp)
+	}
+	// Must contain --dangerously-skip-permissions and --model (tmux_paste BuildArgs).
+	required := []string{"--dangerously-skip-permissions", "--model"}
+	for _, want := range required {
+		if !strings.Contains(resp, want) {
+			t.Errorf("response = %q, want to contain %q", resp, want)
+		}
+	}
+	// Must NOT contain headless-mode flags (legacy arg-mode BuildArgs branch).
+	forbidden := []string{"--bare", "--print", "--output-format", "--verbose"}
+	for _, bad := range forbidden {
+		if strings.Contains(resp, bad) {
+			t.Errorf("response = %q, MUST NOT contain headless flag %q", resp, bad)
+		}
+	}
+}
+
 func TestTmuxAgentHandler_FakeAgent_SuccessfulExecution(t *testing.T) {
 	scriptDir := t.TempDir()
 	script := writeFakeAgent(t, scriptDir, "FAKE_AGENT_OUTPUT_OK", 0)
