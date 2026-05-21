@@ -898,6 +898,161 @@ func TestCodexArgMode_AC2_BackwardCompat(t *testing.T) {
 	}
 }
 
+// writeFakeGeminiEchoArgvThenIdle installs a copy of testdata/fake-claude.sh
+// under the name "gemini" in dir so the handler resolves the gemini template's
+// Binary="gemini" via PATH to our script. The fake binary handles mode
+// "echo_argv_then_idle" (set via ACD_SLING_FAKE_GEMINI_MODE) by writing
+// "[gemini] <argv>" to /dev/tty (bypassing the StructuredOutput stdout
+// redirect — though gemini does not set StructuredOutput, we still use /dev/tty
+// for symmetry with codex), then printing the PromptPrefix on its own line,
+// then idling indefinitely. Returns the installed script path.
+func writeFakeGeminiEchoArgvThenIdle(t *testing.T, dir string) string {
+	t.Helper()
+	src := filepath.Join("tmux", "testdata", "fake-claude.sh")
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read fake-claude.sh fixture: %v", err)
+	}
+	script := filepath.Join(dir, "gemini")
+	if err := os.WriteFile(script, data, 0o755); err != nil {
+		t.Fatalf("write fake gemini: %v", err)
+	}
+	return script
+}
+
+// TestGeminiArgMode_AC3_WaitForIdleCoexistence is the AC-3 paired-integration
+// test that pins the A-SIG-8 + B-SIG-H backward-compatibility contract for the
+// WaitForIdle completion strategy: introducing Template.PromptMode for the
+// claude tmux_paste branch (step 02-01) MUST NOT alter how legacy providers —
+// gemini with PromptMode="" and ExitsOnComplete=false — dispatch through
+// TmuxAgentHandler.Execute.
+//
+// B-SIG-H resolution: this test names the Tmux.WaitForIdle strategy explicitly
+// (not "same as before patch"). The handler dispatches WaitForIdle when
+// ExitsOnComplete=false (see tmux_handler.go around line 246). WaitForIdle
+// requires ConsecutiveIdle=2 polls at PollInterval=200ms, so total elapsed
+// MUST be >= 2 * PollInterval (400ms) — that timing observation is the proof
+// that the WaitForIdle path ran (and not WaitForExit, which would return
+// immediately on pane exit).
+//
+// Scenario (AC-3): given a real tmux server, a fake gemini binary on PATH that
+// echoes its argv to the pane and prints PromptPrefix then idles, a kilroy
+// node with agent_tool="gemini", and a gemini template with PromptMode=""
+// and ExitsOnComplete=false (overridden from registry default for this test
+// to force the WaitForIdle path), invoking TmuxAgentHandler.Execute MUST cause
+// the prompt to be passed as a CLI argument (proving the legacy arg-mode
+// path), the pane MUST NOT carry a bracketed-paste delimiter \x1b[200~
+// (proving no tmux paste-buffer dispatch), elapsed time MUST be at least
+// 2 * WaitConfig.PollInterval (proving the WaitForIdle path ran multiple
+// poll cycles, not WaitForExit), and Outcome.Status MUST be StatusSuccess.
+func TestGeminiArgMode_AC3_WaitForIdleCoexistence(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+
+	// Set up a fake gemini on PATH that echoes argv then idles, so the gemini
+	// template (Binary="gemini") resolves to our script.
+	scriptDir := t.TempDir()
+	_ = writeFakeGeminiEchoArgvThenIdle(t, scriptDir)
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+origPath)
+	// Select the echo_argv_then_idle mode in the fake binary.
+	t.Setenv("ACD_SLING_FAKE_GEMINI_MODE", "echo_argv_then_idle")
+
+	// Build a registry whose gemini template is overridden to PromptMode=""
+	// (legacy arg-mode) and ExitsOnComplete=false (forcing WaitForIdle path —
+	// B-SIG-H names this strategy explicitly). The registry-default Gemini()
+	// has ExitsOnComplete=true which would dispatch WaitForExit instead.
+	reg := templates.DefaultRegistry()
+	idleGemini := templates.Gemini()
+	idleGemini.PromptMode = ""        // legacy arg-mode
+	idleGemini.ExitsOnComplete = false // force WaitForIdle path
+	reg.Register(idleGemini)
+
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	const promptText = "ac3-gemini-wait-for-idle-prompt"
+	node := model.NewNode("ac3_int_node")
+	node.Attrs["agent_tool"] = "gemini"
+	node.Attrs["prompt"] = promptText
+
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			Options: engine.RunOptions{RunID: "ac3-int"},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Capture wall time around Execute to observe the WaitForIdle elapsed-time
+	// minimum (B-SIG-H proof-by-timing).
+	const pollInterval = 200 * time.Millisecond // matches WaitConfig in tmux_handler.go
+	const consecutiveIdle = 2                   // matches WaitConfig in tmux_handler.go
+	minElapsed := time.Duration(consecutiveIdle) * pollInterval
+	start := time.Now()
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if outcome.Status != runtime.StatusSuccess {
+		t.Fatalf("status = %q, want success (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+
+	// AC-3 evidence 1 (B-SIG-H): elapsed >= 2 * PollInterval proves the
+	// WaitForIdle path ran multiple poll cycles. WaitForExit would return
+	// the moment the pane died; WaitForIdle must observe ConsecutiveIdle
+	// consecutive idle polls separated by PollInterval each. The fake binary
+	// idles forever, so the handler exits only after the idle-detection loop
+	// has observed enough consecutive prompt-prefix matches.
+	if elapsed < minElapsed {
+		t.Errorf("elapsed = %v, want >= %v (proves WaitForIdle path took at least %d poll cycles of %v)", elapsed, minElapsed, consecutiveIdle, pollInterval)
+	}
+
+	// Read the pane capture persisted to response.md.
+	respPath := filepath.Join(logsRoot, "ac3_int_node", "response.md")
+	respBytes, err := os.ReadFile(respPath)
+	if err != nil {
+		t.Fatalf("read response.md: %v", err)
+	}
+	resp := string(respBytes)
+
+	// AC-3 evidence 2: pane contains the prompt as a CLI argument. The fake
+	// gemini echoes "[gemini] <argv>" so seeing promptText in resp proves it
+	// reached the binary via argv (not via tmux paste-buffer).
+	if !strings.Contains(resp, promptText) {
+		t.Errorf("response = %q, want to contain prompt %q (proves arg-mode delivery)", resp, promptText)
+	}
+	// The [gemini] marker confirms our fake ran (catches accidental fallback
+	// to a real gemini binary on PATH).
+	if !strings.Contains(resp, "[gemini]") {
+		t.Errorf("response = %q, want to contain [gemini] argv marker", resp)
+	}
+
+	// AC-3 evidence 3: no bracketed-paste-start delimiter — its presence would
+	// prove SendInputBracketed was called, contradicting the arg-mode contract
+	// (PromptMode="" must NOT trigger tmux_paste dispatch).
+	const bracketedPasteStart = "\x1b[200~"
+	if strings.Contains(resp, bracketedPasteStart) {
+		t.Errorf("response = %q, MUST NOT contain bracketed-paste delimiter %q (gemini PromptMode=\"\" must not trigger tmux_paste)", resp, bracketedPasteStart)
+	}
+}
+
 func TestTmuxAgentHandler_FakeAgent_SuccessfulExecution(t *testing.T) {
 	scriptDir := t.TempDir()
 	script := writeFakeAgent(t, scriptDir, "FAKE_AGENT_OUTPUT_OK", 0)

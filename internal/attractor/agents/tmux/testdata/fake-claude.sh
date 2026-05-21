@@ -32,13 +32,33 @@ mode="${ACD_SLING_FAKE_CLAUDE_MODE:-${ACD_SLING_FAKE_CODEX_MODE:-${ACD_SLING_FAK
 
 case "$mode" in
   echo_and_exit)
-    # AC-2/3/4/17b/18b backward-compat / env-var override — echo argv to pane.
+    # AC-2/4/17b/18b backward-compat / env-var override — echo argv to pane.
     # Writes to /dev/tty to bypass the StructuredOutput stdout redirect that the
     # tmux agent handler applies for templates with StructuredOutput=true
     # (codex). Without /dev/tty the pane would be empty and AC-2 could not
     # observe the dispatched argv.
     printf '[%s] %s\n' "$marker" "$*" > /dev/tty
     exit 0 ;;
+
+  echo_argv_then_idle)
+    # AC-3 backward-compat for WaitForIdle path — echo argv, print PromptPrefix,
+    # then idle indefinitely until the handler destroys the tmux session. Used to
+    # prove that ExitsOnComplete=false providers (gemini default) still dispatch
+    # the prompt via arg-mode when Template.PromptMode="", and that the handler
+    # takes the WaitForIdle (not WaitForExit) path. The marker on the argv echo
+    # line lets the test grep for the prompt as a CLI argument; the PromptPrefix
+    # token at the start of a new line lets WaitForIdle declare the pane idle
+    # after ConsecutiveIdle consecutive polls.
+    printf '[%s] %s\n' "$marker" "$*" > /dev/tty
+    # PromptPrefix is the second positional from the env (default ">" for
+    # gemini). Print it on its own line so WaitForIdle's hasPromptPrefix matcher
+    # sees it as a fresh prompt. We do NOT print the bracketed-paste delimiter,
+    # which proves SendInputBracketed was not called.
+    promptPrefix="${FAKE_PROMPT_PREFIX:->}"
+    printf '%s\n' "$promptPrefix" > /dev/tty
+    # Idle indefinitely; the handler destroys the session via DestroySession
+    # after WaitForIdle returns nil. Sleep in a tight loop so signals propagate.
+    while true; do sleep 1; done ;;
 
   *)
     printf 'fake-claude: unknown mode=%s\n' "$mode" >&2
