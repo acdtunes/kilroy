@@ -4,11 +4,15 @@ package agents
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 	"testing"
+	"testing/quick"
 	"time"
 
 	"github.com/danshapiro/kilroy/internal/attractor/agents/templates"
@@ -64,6 +68,95 @@ func fakeAgentTemplate(scriptPath string) templates.Template {
 		},
 		ExitsOnComplete: true,
 		StartupTimeout:  5 * time.Second,
+	}
+}
+
+// sessionNameRunID is a generator type for runID matching [a-z0-9]{8}.
+type sessionNameRunID string
+
+// Generate produces a random runID of exactly 8 chars from [a-z0-9].
+func (sessionNameRunID) Generate(r *rand.Rand, _ int) reflect.Value {
+	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+	b := make([]byte, 8)
+	for i := range b {
+		b[i] = alphabet[r.Intn(len(alphabet))]
+	}
+	return reflect.ValueOf(sessionNameRunID(b))
+}
+
+// sessionNameNodeID is a generator type for nodeID matching [a-z0-9_]{1,32}.
+type sessionNameNodeID string
+
+// Generate produces a random nodeID of length 1..32 from [a-z0-9_].
+func (sessionNameNodeID) Generate(r *rand.Rand, _ int) reflect.Value {
+	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789_"
+	n := 1 + r.Intn(32) // 1..32 inclusive
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = alphabet[r.Intn(len(alphabet))]
+	}
+	return reflect.ValueOf(sessionNameNodeID(b))
+}
+
+// pairKey concatenates a (runID, nodeID) pair into a unique key.
+func pairKey(runID, nodeID string) string {
+	return runID + "\x00" + nodeID
+}
+
+// TestBuildSessionName_AC5b_Properties asserts the four properties relied on
+// by AC-5 (collision-safety across concurrent runs):
+//   - Idempotent: same (runID, nodeID) yields same name.
+//   - Distinct: distinct pairs yield distinct names.
+//   - Format: every name matches ^kilroy(-[a-zA-Z0-9_]+)+$.
+//   - Length-bounded: every name is at most 128 chars.
+func TestBuildSessionName_AC5b_Properties(t *testing.T) {
+	formatRE := regexp.MustCompile(`^kilroy(-[a-zA-Z0-9_]+)+$`)
+
+	// Idempotence: a single pair maps to the same name across calls.
+	idempotent := func(runID sessionNameRunID, nodeID sessionNameNodeID) bool {
+		a := buildSessionName(string(runID), string(nodeID))
+		b := buildSessionName(string(runID), string(nodeID))
+		return a == b
+	}
+	if err := quick.Check(idempotent, &quick.Config{MaxCount: 200}); err != nil {
+		t.Fatalf("idempotence property failed: %v", err)
+	}
+
+	// Format + length bound: every generated name matches the regex and fits
+	// within 128 characters.
+	formatAndLength := func(runID sessionNameRunID, nodeID sessionNameNodeID) bool {
+		name := buildSessionName(string(runID), string(nodeID))
+		if len(name) > 128 {
+			return false
+		}
+		return formatRE.MatchString(name)
+	}
+	if err := quick.Check(formatAndLength, &quick.Config{MaxCount: 200}); err != nil {
+		t.Fatalf("format/length property failed: %v", err)
+	}
+
+	// Distinctness: collect 500 distinct (runID, nodeID) pairs and verify the
+	// resulting names are pairwise distinct. quick.Check can't easily express
+	// pairwise properties, so accumulate and assert separately.
+	const samples = 500
+	seenPairs := make(map[string]struct{}, samples)
+	nameToPair := make(map[string]string, samples)
+	r := rand.New(rand.NewSource(1)) // deterministic seed for reproducibility
+	for collected := 0; collected < samples; {
+		runID := sessionNameRunID("").Generate(r, 0).Interface().(sessionNameRunID)
+		nodeID := sessionNameNodeID("").Generate(r, 0).Interface().(sessionNameNodeID)
+		pk := pairKey(string(runID), string(nodeID))
+		if _, dup := seenPairs[pk]; dup {
+			continue // skip duplicate input pairs; we want distinct inputs.
+		}
+		seenPairs[pk] = struct{}{}
+		collected++
+
+		name := buildSessionName(string(runID), string(nodeID))
+		if existing, clash := nameToPair[name]; clash && existing != pk {
+			t.Fatalf("distinctness property failed: pairs %q and %q both produced name %q", existing, pk, name)
+		}
+		nameToPair[name] = pk
 	}
 }
 
