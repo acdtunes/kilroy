@@ -689,13 +689,6 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 		}
 	}
 	wait := h.waitForStatusFile(exec, sessionName, beadID, tmpl.BusyIndicators, tmpl.PromptPrefix, time.Now().Add(overallTimeout))
-	finalStatus := wait.FinalStatus
-	finalStatusSet := wait.FinalStatusSet
-	panePostPasteDead := wait.PanePostPasteDead
-	panePostPasteExitCode := wait.PanePostPasteExitCode
-	idleDetected := wait.IdleDetected
-	beadCloseDetected := wait.BeadCloseDetected
-	deadlineExceeded := wait.DeadlineExceeded
 	capturedOutput, _ := h.Tmux.CaptureOutput(sessionName, 0)
 	if stageDir != "" && strings.TrimSpace(capturedOutput) != "" {
 		_ = os.WriteFile(filepath.Join(stageDir, "response.md"), []byte(capturedOutput), 0o644)
@@ -703,7 +696,7 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 	_ = h.Tmux.DestroySession(sessionName)
 	// === Resolution dispatch ===
 	// Success arms first.
-	if beadCloseDetected {
+	if wait.BeadCloseDetected {
 		if exec != nil && exec.Engine != nil {
 			exec.Engine.AppendProgress(map[string]any{
 				"event":   "tmux_paste_completion_via_bead_close",
@@ -723,7 +716,7 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 			},
 		}, nil
 	}
-	if finalStatusSet && !finalStatus.ParseError && !finalStatus.InvalidEnum && strings.EqualFold(finalStatus.Status, "success") {
+	if wait.FinalStatusSet && !wait.FinalStatus.ParseError && !wait.FinalStatus.InvalidEnum && strings.EqualFold(wait.FinalStatus.Status, "success") {
 		if exec != nil && exec.Engine != nil {
 			exec.Engine.AppendProgress(map[string]any{
 				"event":      "tmux_paste_success",
@@ -744,98 +737,122 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 		}, nil
 	}
 	// Failure arms — classify per ADR-0004.
-	var (
-		subtype       string
-		failureClass  string
-		failureReason string
-		emitMechanism bool // true → emit tmux_paste_failure event
-		metaExtras    = map[string]any{}
-	)
-	switch {
-	case finalStatusSet && finalStatus.InvalidEnum:
-		// AC-10d invalid enum.
-		subtype = "status_parse_error"
-		failureClass = "deterministic"
-		failureReason = fmt.Sprintf("agent sentinel contained invalid status value %q for tool %q", finalStatus.Status, toolName)
-		emitMechanism = true
-	case finalStatusSet && finalStatus.ParseError:
-		// AC-10 / AC-10c persistent parse error.
-		subtype = "status_parse_error"
-		failureClass = "deterministic"
-		failureReason = fmt.Sprintf("agent sentinel did not parse as JSON or was missing required status field for tool %q", toolName)
-		emitMechanism = true
-	case finalStatusSet && (strings.EqualFold(finalStatus.Status, "fail") || strings.EqualFold(finalStatus.Status, "failure")):
-		// AC-10e / AC-10f agent-reported fail. NOT a mechanism failure;
-		// no tmux_paste_failure event. Honor agent payload.
-		subtype = strings.TrimSpace(finalStatus.FailureSubtype)
-		failureClass = strings.TrimSpace(finalStatus.FailureClass)
-		if failureClass == "" {
-			failureClass = "deterministic"
-		}
-		if reason := strings.TrimSpace(finalStatus.FailureReason); reason != "" {
-			failureReason = reason
-		} else {
-			failureReason = fmt.Sprintf("agent reported %s without a failure_reason (tool %q)", strings.ToLower(finalStatus.Status), toolName)
-		}
-		emitMechanism = false
-	case panePostPasteDead:
-		if panePostPasteExitCode > 0 {
-			subtype = "pane_exit_nonzero"
-		} else {
-			subtype = "pane_exit_pre_status"
-		}
-		failureClass = "deterministic"
-		failureReason = fmt.Sprintf("pane process exited with code %d before producing a success sentinel (tool %q)", panePostPasteExitCode, toolName)
-		emitMechanism = true
-		metaExtras["exit_code"] = panePostPasteExitCode
-	case idleDetected:
-		// AC-9 sentinel_missing.
-		subtype = "sentinel_missing"
-		failureClass = "deterministic"
-		failureReason = fmt.Sprintf("agent went idle without producing the status sentinel (tool %q)", toolName)
-		emitMechanism = true
-	case deadlineExceeded:
-		// AC-11 overall_timeout — pane still alive at deadline.
-		subtype = "overall_timeout"
-		failureClass = "transient_infra"
-		failureReason = fmt.Sprintf("overall handler deadline (%s) exceeded before completion signal (tool %q)", overallTimeout, toolName)
-		emitMechanism = true
-	default:
-		// Defensive fallback — should not be reachable.
-		subtype = "sentinel_missing"
-		failureClass = "deterministic"
-		failureReason = fmt.Sprintf("waitForStatusFile race exited without classification for tool %q", toolName)
-		emitMechanism = true
-	}
-	if emitMechanism && exec != nil && exec.Engine != nil {
+	classification := classifyWaitResult(wait, overallTimeout, toolName)
+	if classification.EmitMechanism && exec != nil && exec.Engine != nil {
 		event := map[string]any{
 			"event":   "tmux_paste_failure",
-			"subtype": subtype,
+			"subtype": classification.Subtype,
 			"node_id": node.ID,
 			"tool":    toolName,
 			"session": sessionName,
 		}
-		if v, ok := metaExtras["exit_code"]; ok {
+		if v, ok := classification.MetaExtras["exit_code"]; ok {
 			event["exit_code"] = v
 		}
 		exec.Engine.AppendProgress(event)
 	}
 	meta := map[string]any{
-		"failure_class":   failureClass,
-		"failure_subtype": subtype,
+		"failure_class":   classification.FailureClass,
+		"failure_subtype": classification.Subtype,
 	}
-	for k, v := range metaExtras {
+	for k, v := range classification.MetaExtras {
 		meta[k] = v
 	}
 	return runtime.Outcome{
 		Status:        runtime.StatusFail,
-		FailureReason: failureReason,
+		FailureReason: classification.FailureReason,
 		Meta:          meta,
 		ContextUpdates: map[string]any{
-			"failure_class": failureClass,
+			"failure_class": classification.FailureClass,
 			"last_stage":    node.ID,
 		},
 	}, nil
+}
+
+// waitClassification carries the ADR-0004 failure-row mapping for a
+// waitForStatusFile outcome that did not land in a success arm.
+type waitClassification struct {
+	Subtype       string         // failure_subtype (sentinel_missing, status_parse_error, etc.)
+	FailureClass  string         // failure_class (deterministic | transient_infra)
+	FailureReason string         // human-readable reason for Outcome.FailureReason
+	EmitMechanism bool           // true → emit tmux_paste_failure telemetry event
+	MetaExtras    map[string]any // optional additional Outcome.Meta keys (e.g. exit_code)
+}
+
+// classifyWaitResult maps a waitForStatusFile non-success outcome onto its
+// ADR-0004 failure-class table row. Pure function — no IO, no globals, no
+// telemetry side effects (the caller emits the event using the EmitMechanism
+// + Subtype fields). Pulled out of runTmuxPasteArm so the failure-row table
+// is auditable and testable in isolation from the race loop and the dispatch
+// scaffolding.
+//
+// Precedence order matches the original inline switch:
+//  1. finalStatus invalid enum  → status_parse_error
+//  2. finalStatus parse error   → status_parse_error
+//  3. finalStatus agent fail    → honor agent payload (NOT a mechanism failure)
+//  4. pane post-paste dead      → pane_exit_{nonzero,pre_status}
+//  5. idle detected             → sentinel_missing
+//  6. deadline exceeded         → overall_timeout
+//  7. defensive fallback        → sentinel_missing (should not be reachable)
+func classifyWaitResult(wait waitForStatusFileResult, overallTimeout time.Duration, toolName string) waitClassification {
+	out := waitClassification{MetaExtras: map[string]any{}}
+	switch {
+	case wait.FinalStatusSet && wait.FinalStatus.InvalidEnum:
+		// AC-10d invalid enum.
+		out.Subtype = "status_parse_error"
+		out.FailureClass = "deterministic"
+		out.FailureReason = fmt.Sprintf("agent sentinel contained invalid status value %q for tool %q", wait.FinalStatus.Status, toolName)
+		out.EmitMechanism = true
+	case wait.FinalStatusSet && wait.FinalStatus.ParseError:
+		// AC-10 / AC-10c persistent parse error.
+		out.Subtype = "status_parse_error"
+		out.FailureClass = "deterministic"
+		out.FailureReason = fmt.Sprintf("agent sentinel did not parse as JSON or was missing required status field for tool %q", toolName)
+		out.EmitMechanism = true
+	case wait.FinalStatusSet && (strings.EqualFold(wait.FinalStatus.Status, "fail") || strings.EqualFold(wait.FinalStatus.Status, "failure")):
+		// AC-10e / AC-10f agent-reported fail. NOT a mechanism failure;
+		// no tmux_paste_failure event. Honor agent payload.
+		out.Subtype = strings.TrimSpace(wait.FinalStatus.FailureSubtype)
+		out.FailureClass = strings.TrimSpace(wait.FinalStatus.FailureClass)
+		if out.FailureClass == "" {
+			out.FailureClass = "deterministic"
+		}
+		if reason := strings.TrimSpace(wait.FinalStatus.FailureReason); reason != "" {
+			out.FailureReason = reason
+		} else {
+			out.FailureReason = fmt.Sprintf("agent reported %s without a failure_reason (tool %q)", strings.ToLower(wait.FinalStatus.Status), toolName)
+		}
+		out.EmitMechanism = false
+	case wait.PanePostPasteDead:
+		if wait.PanePostPasteExitCode > 0 {
+			out.Subtype = "pane_exit_nonzero"
+		} else {
+			out.Subtype = "pane_exit_pre_status"
+		}
+		out.FailureClass = "deterministic"
+		out.FailureReason = fmt.Sprintf("pane process exited with code %d before producing a success sentinel (tool %q)", wait.PanePostPasteExitCode, toolName)
+		out.EmitMechanism = true
+		out.MetaExtras["exit_code"] = wait.PanePostPasteExitCode
+	case wait.IdleDetected:
+		// AC-9 sentinel_missing.
+		out.Subtype = "sentinel_missing"
+		out.FailureClass = "deterministic"
+		out.FailureReason = fmt.Sprintf("agent went idle without producing the status sentinel (tool %q)", toolName)
+		out.EmitMechanism = true
+	case wait.DeadlineExceeded:
+		// AC-11 overall_timeout — pane still alive at deadline.
+		out.Subtype = "overall_timeout"
+		out.FailureClass = "transient_infra"
+		out.FailureReason = fmt.Sprintf("overall handler deadline (%s) exceeded before completion signal (tool %q)", overallTimeout, toolName)
+		out.EmitMechanism = true
+	default:
+		// Defensive fallback — should not be reachable.
+		out.Subtype = "sentinel_missing"
+		out.FailureClass = "deterministic"
+		out.FailureReason = fmt.Sprintf("waitForStatusFile race exited without classification for tool %q", toolName)
+		out.EmitMechanism = true
+	}
+	return out
 }
 
 // waitForStatusFileResult captures which of the 5 mutually-exclusive race
