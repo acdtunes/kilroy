@@ -415,3 +415,168 @@ func TestWalkingSkeleton_AC5_TwoConcurrentSlings(t *testing.T) {
 			testSocket, remaining)
 	}
 }
+
+// TestWalkingSkeleton_AC5c_StalePreExistingSession is the AC-5c paired-
+// integration proof for step 02-45. It pre-seeds a stale tmux session on
+// the shared city socket (representing a leftover from a prior, unrelated
+// run — e.g. a previous operator's aborted sling) and then drives a fresh
+// `handler.Execute` against an unrelated node. The handler MUST NOT
+// garbage-collect tmux sessions belonging to OTHER runs; it must use its
+// OWN distinct session name and leave the stale session alone.
+//
+// Falsifiable witnesses per AC-5c:
+//  1. outcome.Status == StatusSuccess — fresh sling succeeds despite the
+//     unrelated stale session on the socket.
+//  2. The fresh sling's session name (buildSessionName(freshRunID,
+//     freshNodeID)) differs from the stale session name — proves the
+//     handler did not collide with or reuse the stale session.
+//  3. The stale session STILL EXISTS on the socket after the fresh sling
+//     completes — proves the handler did not GC sessions outside its scope.
+//     This is the central falsifiable witness: if the handler scans the
+//     socket and kills stale sessions, this assertion fails.
+//  4. hello.txt exists in the fresh worktree with the expected marker —
+//     proves the fresh sling actually ran end-to-end (not a no-op that
+//     "succeeded" because it short-circuited).
+//  5. The handler's OWN session (buildSessionName(freshRunID, freshNodeID))
+//     is gone after Execute returns — proves normal cleanup still works.
+//
+// Scope simplification (kilroy-only, mirrors steps 01-01 / 01-02): no
+// `acd sling` CLI, no dolt, no bd. We pre-seed the stale session directly
+// via `tmux new-session -d` and drive the handler directly. The deferred
+// CLI-driven equivalent ("acd sling refuses to clobber prior operator's
+// session") is tracked under follow-up bead acd-city-9np.
+//
+// Production-code scope per the prompt: NONE expected. The handler's
+// session-naming + cleanup logic already enforces per-run scoping; this
+// test exists to prove it does not regress into broad GC. If a production
+// bug surfaces (e.g. handler kills sessions matching a `kilroy-*` prefix),
+// fix minimally and document with a `fix(...)` commit citing Step-ID
+// 02-45.
+func TestWalkingSkeleton_AC5c_StalePreExistingSession(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+
+	// Avoid leakage from any ambient prompt-mode overrides.
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	// Install fake-claude binary on disk.
+	scriptDir := t.TempDir()
+	fakeScriptPath := writeFakeClaudeFixture(t, scriptDir)
+	t.Setenv("ACD_SLING_FAKE_CLAUDE_MODE", "ready_then_write_success_writes_hello")
+
+	// Override claude template's Binary to point at the fake.
+	reg := templates.DefaultRegistry()
+	claudeTmpl := reg.Get("claude")
+	if claudeTmpl == nil {
+		t.Fatalf("registry missing claude template")
+	}
+	claudeTmpl.Binary = fakeScriptPath
+	claudeTmpl.StartupTimeout = 5 * time.Second
+	reg.Register(*claudeTmpl)
+
+	// Fresh tmux server on the city socket.
+	_ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+	mgr := tmux.NewManager(testSocket)
+	t.Cleanup(func() { _ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run() })
+
+	// Pre-seed a stale session belonging to an UNRELATED prior run. The
+	// name deliberately starts with "kilroy-" (the handler's naming prefix)
+	// to ensure any prefix-based GC would catch it; the test demands the
+	// handler scope cleanup by EXACT session name, not by prefix.
+	const staleSessionName = "kilroy-stale-runid-stale-node"
+	if err := exec.Command("tmux", "-u", "-L", testSocket,
+		"new-session", "-d", "-s", staleSessionName, "sleep 60").Run(); err != nil {
+		t.Fatalf("failed to pre-seed stale tmux session %q: %v", staleSessionName, err)
+	}
+
+	// Sanity: confirm the stale session is actually on the socket before
+	// we drive the handler — otherwise the post-condition is vacuous.
+	stalePreCheck, _ := exec.Command("tmux", "-u", "-L", testSocket,
+		"list-sessions", "-F", "#{session_name}").CombinedOutput()
+	if !strings.Contains(string(stalePreCheck), staleSessionName) {
+		t.Fatalf("test bug: stale session %q not present on socket before Execute; got %q",
+			staleSessionName, string(stalePreCheck))
+	}
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   5 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	worktreeDir := t.TempDir()
+	const (
+		freshRunID  = "ac5c-fresh"
+		freshNodeID = "ac5c_node"
+	)
+
+	// Witness #2: pre-compute the fresh session name and confirm it
+	// differs from the stale one.
+	freshSessionName := buildSessionName(freshRunID, freshNodeID)
+	if freshSessionName == staleSessionName {
+		t.Fatalf("test bug: fresh session name %q collides with stale %q",
+			freshSessionName, staleSessionName)
+	}
+
+	node := model.NewNode(freshNodeID)
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt"] = "AC-5c stale-session paired integration"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: worktreeDir,
+		Engine: &engine.Engine{
+			LogsRoot: logsRoot,
+			Options:  engine.RunOptions{RunID: freshRunID},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute returned error: %v", err)
+	}
+
+	// Witness #1: fresh run succeeded.
+	if outcome.Status != runtime.StatusSuccess {
+		t.Fatalf("outcome.Status = %q, want StatusSuccess (reason: %s)",
+			outcome.Status, outcome.FailureReason)
+	}
+
+	// Witness #4: hello.txt proves the fresh sling actually ran.
+	helloPath := filepath.Join(worktreeDir, "hello.txt")
+	helloBytes, err := os.ReadFile(helloPath)
+	if err != nil {
+		t.Fatalf("read hello.txt at %s: %v", helloPath, err)
+	}
+	if !strings.Contains(string(helloBytes), "hello from fake-claude") {
+		t.Errorf("hello.txt content = %q, want to contain 'hello from fake-claude'",
+			string(helloBytes))
+	}
+
+	// Witness #5: handler's own session is gone (normal cleanup works).
+	assertSessionDestroyed(t, freshSessionName)
+
+	// Witness #3 (THE central falsifiable witness): the stale session is
+	// STILL on the socket. If the handler garbage-collected it, this
+	// assertion fails and we have a production bug to surface.
+	stalePostCheck, _ := exec.Command("tmux", "-u", "-L", testSocket,
+		"list-sessions", "-F", "#{session_name}").CombinedOutput()
+	if !strings.Contains(string(stalePostCheck), staleSessionName) {
+		t.Errorf("stale session %q was destroyed by handler — handler must not GC sessions outside its run scope; sessions on socket = %q",
+			staleSessionName, strings.TrimSpace(string(stalePostCheck)))
+	}
+
+	// Cleanup: kill the stale session we seeded so the next test starts
+	// clean. (t.Cleanup above will kill-server, but be explicit.)
+	_ = exec.Command("tmux", "-u", "-L", testSocket,
+		"kill-session", "-t", staleSessionName).Run()
+}
