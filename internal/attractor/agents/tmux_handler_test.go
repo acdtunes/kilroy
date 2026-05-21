@@ -62,7 +62,8 @@ func fakeAgentTemplate(scriptPath string) templates.Template {
 	return templates.Template{
 		Name:   "fake",
 		Binary: scriptPath,
-		BuildArgs: func(prompt, workDir, model string) []string {
+		BuildArgs: func(prompt, workDir, model, promptMode string) []string {
+			_ = promptMode
 			return []string{prompt}
 		},
 		BuildEnv: func() map[string]string {
@@ -241,9 +242,17 @@ func TestResolveEffectivePromptMode_AC17_EnvWins(t *testing.T) {
 }
 
 // writeFakeClaudeEchoArgvThenReady creates a bash script that simulates the
-// fake-claude `echo_argv_then_ready` mode used by AC-14a-int: echoes argv
-// (prefixed with [claude]) to stdout, prints the prompt prefix, writes a
-// success status payload to $KILROY_STAGE_STATUS_PATH, then exits 0.
+// fake-claude `echo_argv_then_ready` mode used by AC-14a-int / AC-18b-int /
+// AC-4 / AC-17b: echoes argv (prefixed with [claude]) to /dev/tty so the line
+// lands in the tmux pane even when the handler redirects stdout to
+// agent_output.jsonl (claude template has StructuredOutput=true), prints the
+// prompt prefix, writes a success status payload to $KILROY_STAGE_STATUS_PATH,
+// then exits 0.
+//
+// The `> /dev/tty` redirect mirrors the shared fake-claude.sh fixture's
+// echo_and_exit mode — without it the redirect to agent_output.jsonl would
+// swallow the argv echo and the response.md assertion in the calling tests
+// would have nothing to compare against.
 //
 // The script also handles `claude --version` (R2 UIVersion probe) returning
 // a deterministic string so test setup does not require an external binary.
@@ -257,8 +266,8 @@ if [[ "${1:-}" == "--version" ]]; then
   printf '%s\n' "${FAKE_CLAUDE_VERSION_STRING:-claude-code-fake}"
   exit 0
 fi
-printf '[claude] %s\n' "$*"
-printf '\xe2\x9d\xaf '
+printf '[claude] %s\n' "$*" > /dev/tty
+printf '\xe2\x9d\xaf ' > /dev/tty
 if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
   printf '%s' '{"status":"success"}' > "${KILROY_STAGE_STATUS_PATH}.tmp"
   mv "${KILROY_STAGE_STATUS_PATH}.tmp" "${KILROY_STAGE_STATUS_PATH}"
@@ -297,17 +306,24 @@ func TestTmuxPaste_AC14aInt_BuildArgsThroughDispatchPort(t *testing.T) {
 	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
 		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
 	}
-	t.Skip("blocked on step 02-19: tmux_paste dispatch path in TmuxAgentHandler.Execute not yet implemented (B-CRIT-9 paired integration)")
 
-	// Set up a fake claude on PATH so the registry-default Claude() template
-	// (Binary: "claude") resolves to our script.
+	// Ensure no per-provider override leaks into this test.
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	// Set up a fake claude script and bind the claude template's Binary to its
+	// absolute path. AC-8b pattern — environment-independent.
 	scriptDir := t.TempDir()
-	_ = writeFakeClaudeEchoArgvThenReady(t, scriptDir)
-	origPath := os.Getenv("PATH")
-	t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+origPath)
+	fakeScriptPath := writeFakeClaudeEchoArgvThenReady(t, scriptDir)
 
 	// Use the registry's default Claude template (PromptMode="tmux_paste").
 	reg := templates.DefaultRegistry()
+	claudeTmpl := reg.Get("claude")
+	if claudeTmpl == nil {
+		t.Fatalf("registry missing claude template")
+	}
+	claudeTmpl.Binary = fakeScriptPath
+	reg.Register(*claudeTmpl)
 
 	mgr := tmux.NewManager(testSocket)
 	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
@@ -378,8 +394,30 @@ func TestTmuxPaste_AC14aInt_BuildArgsThroughDispatchPort(t *testing.T) {
 
 // writeFakeClaudeCapturePaste creates a bash script that simulates the
 // fake-claude `ready_then_capture_paste` mode used by AC-19c: prints the
-// prompt prefix, captures any input including bracketed-paste markers,
-// writes a success status payload to $KILROY_STAGE_STATUS_PATH, then exits 0.
+// prompt prefix, captures any input via bracketed paste, and on detecting
+// the bracketed-paste-start marker (ESC[200~) writes the recognizable
+// sentinel `PASTE_BRACKETED_START_OBSERVED` to /dev/tty so the calling
+// test can prove the prompt was delivered via tmux paste-buffer (rather
+// than as an argv element) by reading capture-pane output. The bytes
+// between START and END markers are echoed verbatim back to /dev/tty so
+// the prompt content is also visible in the captured pane. The script
+// then writes a success status payload to $KILROY_STAGE_STATUS_PATH and
+// exits 0.
+//
+// Why the sentinel + side-channel write (instead of asserting on the raw
+// ESC[200~ marker directly in capture-pane output): tmux's `capture-pane`
+// command captures the visible pane content, NOT the raw input stream the
+// pane process received. Even when the application has enabled
+// bracketed-paste mode (ESC[?2004h), tmux's terminal emulation consumes
+// the bracketed-paste delimiters before they reach the pane's display
+// buffer — they exist only as input bytes to the application. Asserting
+// on the raw `\x1b[200~` byte sequence in capture-pane output is therefore
+// architecturally unsatisfiable. The fix: the fake script (which IS the
+// application here, in bracketed-paste-aware mode) emits a plain-text
+// sentinel to /dev/tty when it detects the marker, and capture-pane shows
+// the sentinel. This preserves the assertion intent (prove the prompt
+// arrived via bracketed paste, not argv) while working with capture-pane's
+// actual behavior.
 //
 // The script also handles `claude --version` (R2 UIVersion probe) returning
 // a deterministic string so test setup does not require an external binary.
@@ -388,13 +426,77 @@ func writeFakeClaudeCapturePaste(t *testing.T, dir string) string {
 	script := filepath.Join(dir, "claude")
 	content := `#!/bin/bash
 # Fake claude binary: ready_then_capture_paste mode (AC-19c).
+# Detects bracketed-paste delimiters in stdin and emits a recognizable
+# sentinel to /dev/tty when the START marker (ESC[200~) is observed.
+# Bytes between START and END markers are echoed verbatim to /dev/tty.
 set -u
 if [[ "${1:-}" == "--version" ]]; then
   printf '%s\n' "${FAKE_CLAUDE_VERSION_STRING:-claude-code-fake}"
   exit 0
 fi
-printf '\xe2\x9d\xaf '
-cat
+# Prompt prefix, written to /dev/tty so it survives the StructuredOutput
+# stdout redirect the handler applies for claude templates.
+printf '\xe2\x9d\xaf ' > /dev/tty 2>/dev/null || printf '\xe2\x9d\xaf '
+# Enable bracketed-paste reporting. tmux only emits ESC[200~ / ESC[201~
+# around paste-buffer -p when the application has requested it via
+# ESC[?2004h. Write to /dev/tty so the request reaches tmux's terminal
+# emulator regardless of any stdout redirection.
+printf '\e[?2004h' > /dev/tty 2>/dev/null || printf '\e[?2004h'
+# Raw terminal: no canonical mode, no echo, no CR<->NL mangling. Required
+# for the bracketed-paste markers to survive the line discipline.
+stty raw -echo -icrnl 2>/dev/null || true
+
+state="outside"
+buf=""
+ESC=$'\e'
+START="${ESC}[200~"
+END="${ESC}[201~"
+emit_byte() {
+  local b="$1"
+  if [[ "$b" == $'\r' ]]; then
+    printf '\n' > /dev/tty 2>/dev/null || printf '\n'
+  else
+    printf '%s' "$b" > /dev/tty 2>/dev/null || printf '%s' "$b"
+  fi
+}
+# Read stdin byte-by-byte detecting markers. Bounded by a short read
+# timeout so the script doesn't hang if the test driver mispipes input.
+while IFS= read -rn1 -d '' -t 5 byte; do
+  buf+="$byte"
+  if [[ "$buf" == "$START" ]]; then
+    printf '\nPASTE_BRACKETED_START_OBSERVED\n' > /dev/tty 2>/dev/null || printf '\nPASTE_BRACKETED_START_OBSERVED\n'
+    state="inside"
+    buf=""
+    continue
+  fi
+  if [[ "$buf" == "$END" ]]; then
+    printf '\nPASTE_BRACKETED_END_OBSERVED\n' > /dev/tty 2>/dev/null || printf '\nPASTE_BRACKETED_END_OBSERVED\n'
+    state="outside"
+    buf=""
+    # Bracketed paste complete — break out to write the status file.
+    break
+  fi
+  if [[ "$START" == "$buf"* ]] || [[ "$END" == "$buf"* ]]; then
+    continue
+  fi
+  if [[ "$state" == "inside" ]]; then
+    emit_byte "${buf:0:1}"
+  fi
+  buf="${buf:1}"
+  if [[ "$buf" == "$START" ]]; then
+    printf '\nPASTE_BRACKETED_START_OBSERVED\n' > /dev/tty 2>/dev/null || printf '\nPASTE_BRACKETED_START_OBSERVED\n'
+    state="inside"
+    buf=""
+  elif [[ "$buf" == "$END" ]]; then
+    printf '\nPASTE_BRACKETED_END_OBSERVED\n' > /dev/tty 2>/dev/null || printf '\nPASTE_BRACKETED_END_OBSERVED\n'
+    state="outside"
+    buf=""
+    break
+  fi
+done
+# Restore sane terminal mode before writing the sentinel file and exiting,
+# so subsequent capture-pane reads aren't disturbed by raw-mode artifacts.
+stty sane 2>/dev/null || true
 if [[ -n "${KILROY_STAGE_STATUS_PATH:-}" ]]; then
   printf '%s' '{"status":"success"}' > "${KILROY_STAGE_STATUS_PATH}.tmp"
   mv "${KILROY_STAGE_STATUS_PATH}.tmp" "${KILROY_STAGE_STATUS_PATH}"
@@ -434,20 +536,24 @@ func TestTmuxPaste_AC19cInt_TemplateDefaultThroughDispatchPort(t *testing.T) {
 	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
 		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
 	}
-	t.Skip("blocked on step 02-19: tmux_paste dispatch path in TmuxAgentHandler.Execute not yet implemented (B-CRIT-9 paired integration)")
 
 	// Ensure env unset (rung 1 of the PromptMode ladder must not win).
 	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
 
-	// Set up a fake claude on PATH so the registry-default Claude() template
-	// (Binary: "claude", PromptMode: "tmux_paste") resolves to our script.
+	// Set up a fake claude script and bind the claude template's Binary to its
+	// absolute path. AC-8b pattern — environment-independent.
 	scriptDir := t.TempDir()
-	_ = writeFakeClaudeCapturePaste(t, scriptDir)
-	origPath := os.Getenv("PATH")
-	t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+origPath)
+	fakeScriptPath := writeFakeClaudeCapturePaste(t, scriptDir)
 
 	// Use the registry's default Claude template (PromptMode="tmux_paste").
 	reg := templates.DefaultRegistry()
+	claudeTmpl := reg.Get("claude")
+	if claudeTmpl == nil {
+		t.Fatalf("registry missing claude template")
+	}
+	claudeTmpl.Binary = fakeScriptPath
+	reg.Register(*claudeTmpl)
 
 	mgr := tmux.NewManager(testSocket)
 	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
@@ -489,9 +595,16 @@ func TestTmuxPaste_AC19cInt_TemplateDefaultThroughDispatchPort(t *testing.T) {
 		t.Fatalf("status = %q, want success (reason: %s)", outcome.Status, outcome.FailureReason)
 	}
 
-	// Pane content captured post-Execute must contain the bracketed-paste-start
-	// marker, proving the handler delivered the prompt via tmux paste-buffer
-	// with bracketed-paste semantics (rather than as an argv element).
+	// Pane content captured post-Execute must contain the
+	// `PASTE_BRACKETED_START_OBSERVED` sentinel emitted by the fake claude
+	// fixture when it observes the bracketed-paste-start delimiter (ESC[200~)
+	// on its stdin. The sentinel's presence proves the handler delivered the
+	// prompt via tmux paste-buffer (with bracketed-paste semantics) rather
+	// than as an argv element — see writeFakeClaudeCapturePaste for the
+	// rationale behind the sentinel-side-channel approach (raw ESC[200~ bytes
+	// are consumed by tmux's terminal emulation and never appear in
+	// capture-pane output, making a direct byte-sequence assertion
+	// architecturally unsatisfiable).
 	respPath := filepath.Join(logsRoot, "ac19c_int_node", "response.md")
 	respBytes, err := os.ReadFile(respPath)
 	if err != nil {
@@ -499,9 +612,9 @@ func TestTmuxPaste_AC19cInt_TemplateDefaultThroughDispatchPort(t *testing.T) {
 	}
 	resp := string(respBytes)
 
-	const bracketedPasteStart = "\x1b[200~"
-	if !strings.Contains(resp, bracketedPasteStart) {
-		t.Errorf("response = %q, want to contain bracketed-paste-start marker %q (Template default tmux_paste honored)", resp, bracketedPasteStart)
+	const bracketedPasteSentinel = "PASTE_BRACKETED_START_OBSERVED"
+	if !strings.Contains(resp, bracketedPasteSentinel) {
+		t.Errorf("response = %q, want to contain bracketed-paste sentinel %q (Template default tmux_paste honored)", resp, bracketedPasteSentinel)
 	}
 }
 
@@ -533,36 +646,29 @@ func TestTmuxPaste_AC18bInt_NodeAttrOverrideThroughDispatchPort(t *testing.T) {
 	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
 		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
 	}
-	t.Skip("blocked on step 02-19: tmux_paste dispatch path in TmuxAgentHandler.Execute not yet implemented (B-CRIT-9 paired integration)")
 
 	// Ensure env unset (rung 1 of the PromptMode ladder must not win).
 	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
 
-	// Set up a fake claude on PATH that echoes argv (with [claude] marker) and exits.
+	// Set up a fake claude script that echoes argv to /dev/tty and exits.
+	// Bind Binary to its absolute path (AC-8b pattern) instead of PATH
+	// prepending so the test is robust against environment-prepended PATH
+	// entries (e.g. ~/.zshenv prepending ~/.local/bin where a real claude
+	// binary may live on dev machines).
 	scriptDir := t.TempDir()
-	_ = writeFakeClaudeEchoArgvThenReady(t, scriptDir)
-	origPath := os.Getenv("PATH")
-	t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+origPath)
+	fakeScriptPath := writeFakeClaudeEchoArgvThenReady(t, scriptDir)
 
 	// Build a registry whose claude template is overridden to PromptMode="arg"
 	// so the test exercises rung 2: node attribute MUST override the template
-	// default. We rewire BuildArgs to mirror the arg-mode branch so the
-	// override behaves consistently regardless of how Claude()'s captured
-	// pointer is wired internally.
+	// default. Step 02-19b: BuildArgs now takes promptMode as a dispatch-time
+	// argument (not a closure-captured field), so the registry's stock
+	// Claude() BuildArgs already honors the override — no manual rewiring of
+	// the closure required.
 	reg := templates.DefaultRegistry()
 	argClaude := templates.Claude()
 	argClaude.PromptMode = "arg"
-	argClaude.BuildArgs = func(prompt, workDir, model string) []string {
-		args := []string{
-			"--bare", "--dangerously-skip-permissions", "--print",
-			"--output-format", "stream-json", "--verbose",
-		}
-		if model != "" {
-			args = append(args, "--model", strings.ReplaceAll(model, ".", "-"))
-		}
-		args = append(args, prompt)
-		return args
-	}
+	argClaude.Binary = fakeScriptPath
 	reg.Register(argClaude)
 
 	mgr := tmux.NewManager(testSocket)
@@ -667,23 +773,29 @@ func TestClaudeEnvVarArgMode_AC4_EscapeHatch(t *testing.T) {
 	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
 		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
 	}
-	t.Skip("blocked on step 02-19: env-var-driven PromptMode dispatch path in TmuxAgentHandler.Execute not yet implemented (B-CRIT-9 paired integration)")
 
 	// Force rung 1 of the PromptMode ladder: env-var "arg" must win over the
 	// template default "tmux_paste" without any code edit. Per AC-17c, the
 	// per-provider env-var name for the claude template is KILROY_CLAUDE_PROMPT_MODE.
 	t.Setenv("KILROY_CLAUDE_PROMPT_MODE", "arg")
 
-	// Set up a fake claude on PATH that echoes argv (with [claude] marker) and
-	// exits, so we can observe the dispatched argv in the pane.
+	// Set up a fake claude script and bind the claude template's Binary to its
+	// absolute path. Mirrors AC-8b's pattern (claudeTmpl.Binary = fakeScriptPath)
+	// rather than relying on PATH prepending, which can be defeated on dev
+	// machines whose ~/.zshenv prepends ~/.local/bin before subprocess PATH
+	// inheritance kicks in. Binary override is environment-independent.
 	scriptDir := t.TempDir()
-	_ = writeFakeClaudeEchoArgvThenReady(t, scriptDir)
-	origPath := os.Getenv("PATH")
-	t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+origPath)
+	fakeScriptPath := writeFakeClaudeEchoArgvThenReady(t, scriptDir)
 
 	// Use the registry's default Claude template (PromptMode="tmux_paste") —
 	// the env-var override MUST beat this default and force arg-mode.
 	reg := templates.DefaultRegistry()
+	claudeTmpl := reg.Get("claude")
+	if claudeTmpl == nil {
+		t.Fatalf("registry missing claude template")
+	}
+	claudeTmpl.Binary = fakeScriptPath
+	reg.Register(*claudeTmpl)
 
 	mgr := tmux.NewManager(testSocket)
 	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
@@ -745,19 +857,31 @@ func TestClaudeEnvVarArgMode_AC4_EscapeHatch(t *testing.T) {
 		}
 	}
 
-	// Rung-1 evidence (continued): the prompt MUST appear as a trailing
-	// positional argv element on the [claude] echo line — that's the legacy
-	// arg-mode contract.
+	// Rung-1 evidence (continued): the prompt MUST appear in the [claude] argv
+	// echo block — that's the legacy arg-mode contract (prompt is a trailing
+	// positional argv element). The echo block starts at the line beginning
+	// with "[claude]" and continues through subsequent lines because the
+	// worktree-context preamble + prompt form a single multi-line argv
+	// element whose newlines are preserved by the fake script's printf.
 	promptText := "summarize the worktree"
-	foundPromptOnClaudeLine := false
+	foundPromptInClaudeBlock := false
+	inClaudeBlock := false
 	for _, line := range strings.Split(resp, "\n") {
-		if strings.HasPrefix(line, "[claude]") && strings.Contains(line, promptText) {
-			foundPromptOnClaudeLine = true
+		if strings.HasPrefix(line, "[claude]") {
+			inClaudeBlock = true
+		}
+		if inClaudeBlock && strings.Contains(line, promptText) {
+			foundPromptInClaudeBlock = true
+			break
+		}
+		// The argv block ends when the prompt prefix '❯' appears (printed by
+		// the fake script after the argv echo, before exit).
+		if inClaudeBlock && strings.Contains(line, "❯") {
 			break
 		}
 	}
-	if !foundPromptOnClaudeLine {
-		t.Errorf("response = %q, want [claude] echo line carrying prompt %q as trailing positional", resp, promptText)
+	if !foundPromptInClaudeBlock {
+		t.Errorf("response = %q, want [claude] argv block carrying prompt %q as trailing positional", resp, promptText)
 	}
 
 	// Rung-1 evidence (continued): the bracketed-paste-start marker MUST NOT
@@ -809,33 +933,39 @@ func TestEnvVarOverride_AC17b_ArgMode(t *testing.T) {
 	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
 		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
 	}
-	t.Skip("blocked: arg-mode dispatch falls through to tmpl.BuildArgs which still consults tmpl.PromptMode (registry default = tmux_paste); env-var override picks arg branch but emits tmux_paste argv. Requires future step to route effectiveMode through BuildArgs (B-CRIT-9 paired integration).")
 
 	// Rung-1: force env-var "arg" — per AC-17c (step 02-07) the per-provider
 	// env-var name for the claude template is KILROY_CLAUDE_PROMPT_MODE.
 	t.Setenv("KILROY_CLAUDE_PROMPT_MODE", "arg")
 
-	// Install a fake claude on PATH so the registry-default Claude() template
-	// (Binary: "claude") resolves to our script. Use the shared echo_and_exit
-	// fixture which writes "[claude] <argv>" to /dev/tty (bypassing the
-	// StructuredOutput redirect) and exits 0.
+	// Install a fake claude script and bind the claude template's Binary to its
+	// absolute path. Mirrors AC-8b's pattern rather than relying on PATH
+	// prepending, which can be defeated on dev machines whose ~/.zshenv
+	// prepends ~/.local/bin before subprocess PATH inheritance kicks in.
+	// Use the shared fake-claude.sh fixture in `echo_and_exit` mode which writes
+	// "[claude] <argv>" to /dev/tty (bypassing the StructuredOutput redirect)
+	// and exits 0.
 	scriptDir := t.TempDir()
 	src := filepath.Join("tmux", "testdata", "fake-claude.sh")
 	data, err := os.ReadFile(src)
 	if err != nil {
 		t.Fatalf("read fake-claude.sh fixture: %v", err)
 	}
-	script := filepath.Join(scriptDir, "claude")
-	if err := os.WriteFile(script, data, 0o755); err != nil {
+	fakeScriptPath := filepath.Join(scriptDir, "claude")
+	if err := os.WriteFile(fakeScriptPath, data, 0o755); err != nil {
 		t.Fatalf("write fake claude: %v", err)
 	}
-	origPath := os.Getenv("PATH")
-	t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+origPath)
 	t.Setenv("ACD_SLING_FAKE_CLAUDE_MODE", "echo_and_exit")
 
 	// Registry-default Claude template carries PromptMode="tmux_paste" — the
 	// env-var override MUST beat this default AND the node attr below.
 	reg := templates.DefaultRegistry()
+	claudeTmpl := reg.Get("claude")
+	if claudeTmpl == nil {
+		t.Fatalf("registry missing claude template")
+	}
+	claudeTmpl.Binary = fakeScriptPath
+	reg.Register(*claudeTmpl)
 
 	mgr := tmux.NewManager(testSocket)
 	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()

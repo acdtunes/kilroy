@@ -10,7 +10,11 @@ import (
 type Template struct {
 	Name            string // tool name (e.g. "claude", "codex")
 	Binary          string // executable name
-	BuildArgs       func(prompt, workDir, model string) []string
+	// BuildArgs constructs argv for the binary. The promptMode argument is the
+	// dispatch-time effective PromptMode (resolved from env > node attr > template
+	// default per ADR-0005 R4), NOT necessarily t.PromptMode. Templates that branch
+	// on prompt mode (e.g. claude) MUST consult promptMode; others may ignore it.
+	BuildArgs       func(prompt, workDir, model, promptMode string) []string
 	BuildEnv        func() map[string]string
 	PrepareSession  func(stageDir string, env map[string]string) error // optional pre-session setup (e.g. write config files)
 	StructuredOutput bool  // when true, command output is JSONL; handler redirects to agent_output.jsonl
@@ -40,9 +44,24 @@ type StartupDialog struct {
 	DelayAfter     time.Duration // delay after dismissing
 }
 
-// BuildCommand constructs the full command string for the template.
+// BuildCommand constructs the full command string for the template using
+// t.PromptMode as the dispatch-time mode. Callers that need to override the
+// mode for a single invocation (e.g. the handler when env-var / node attr
+// resolves to a different mode than the template default) should use
+// BuildCommandWithMode.
 func (t *Template) BuildCommand(prompt, workDir, model string) string {
-	args := t.BuildArgs(prompt, workDir, model)
+	return t.BuildCommandWithMode(prompt, workDir, model, t.PromptMode)
+}
+
+// BuildCommandWithMode constructs the full command string for the template
+// using an explicit promptMode override. This is the path the handler uses
+// after resolving the ADR-0005 R4 PromptMode ladder (env > node attr > tmpl
+// default), so the resolved effectiveMode flows all the way through to
+// BuildArgs without depending on the static t.PromptMode field. Fixes the
+// gap documented in ADDENDUM-arg-effective-mode-routing.md where the legacy
+// arg-mode path silently emitted tmux_paste-style argv.
+func (t *Template) BuildCommandWithMode(prompt, workDir, model, promptMode string) string {
+	args := t.BuildArgs(prompt, workDir, model, promptMode)
 	// Simple shell-safe joining for the tmux respawn-pane command.
 	parts := make([]string, 0, len(args)+1)
 	parts = append(parts, t.Binary)

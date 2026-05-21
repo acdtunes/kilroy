@@ -23,10 +23,11 @@ import (
 // stream-json --verbose [--model X] <prompt>. This branch is preserved for
 // backward compatibility.
 func Claude() Template {
-	tmpl := Template{
+	return Template{
 		Name:       "claude",
 		Binary:     "claude",
 		LogLocator: &agentlog.ClaudeLogLocator{},
+		BuildArgs:  buildClaudeArgs(),
 		BuildEnv: func() map[string]string {
 			env := map[string]string{}
 			if key := os.Getenv("ANTHROPIC_API_KEY"); key != "" {
@@ -43,16 +44,19 @@ func Claude() Template {
 		StartupTimeout:   15 * time.Second,
 		PromptMode:       "tmux_paste",
 	}
-	tmpl.BuildArgs = buildClaudeArgs(&tmpl)
-	return tmpl
 }
 
-// buildClaudeArgs returns a BuildArgs closure that branches on tmpl.PromptMode.
-// The closure captures a pointer to the owning Template so callers can override
-// PromptMode after construction (used by tests and future callers).
-func buildClaudeArgs(tmpl *Template) func(prompt, workDir, model string) []string {
-	return func(prompt, workDir, model string) []string {
-		if tmpl.PromptMode == "tmux_paste" {
+// buildClaudeArgs returns a BuildArgs closure that branches on the dispatch-time
+// promptMode parameter. Unlike the prior implementation (which captured a pointer
+// to the owning Template and read tmpl.PromptMode at invocation time), this
+// closure honors the explicit promptMode argument — making the ADR-0005 R4
+// resolver ladder (env > node attr > template default) reach all the way through
+// to argv shaping. See ADDENDUM-arg-effective-mode-routing.md for the bug this
+// fixes (env-var override silently emitted tmux_paste-style argv when the
+// template default was tmux_paste).
+func buildClaudeArgs() func(prompt, workDir, model, promptMode string) []string {
+	return func(prompt, workDir, model, promptMode string) []string {
+		if promptMode == "tmux_paste" {
 			// Interactive TUI mode: prompt arrives via tmux paste, NOT as a CLI arg.
 			// Drop all headless flags and do NOT append the prompt.
 			args := []string{"--dangerously-skip-permissions"}
@@ -62,7 +66,7 @@ func buildClaudeArgs(tmpl *Template) func(prompt, workDir, model string) []strin
 			}
 			return args
 		}
-		// Legacy arg/headless mode (PromptMode == "" or "arg").
+		// Legacy arg/headless mode (promptMode == "" or "arg").
 		args := []string{
 			"--bare", "--dangerously-skip-permissions", "--print",
 			"--output-format", "stream-json", "--verbose",

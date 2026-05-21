@@ -6,9 +6,9 @@ import (
 
 // AC-14a: BuildArgs under tmux_paste PromptMode.
 //
-// Pure unit test: given a claude Template with PromptMode="tmux_paste",
-// calling BuildArgs(prompt="", workDir="/tmp/wt", model="claude-opus-4-7")
-// MUST return a slice that:
+// Pure unit test: given a claude Template and dispatch-time promptMode="tmux_paste",
+// calling BuildArgs(prompt="", workDir="/tmp/wt", model="claude-opus-4-7",
+// promptMode="tmux_paste") MUST return a slice that:
 //   - contains "--dangerously-skip-permissions"
 //   - contains "--model" followed by "claude-opus-4-7"
 //   - does NOT contain "--bare", "--print", "--output-format", "--verbose"
@@ -18,9 +18,8 @@ import (
 // not as a CLI argument; headless-mode flags must be dropped per ADR-0005.
 func TestClaude_BuildArgs_TmuxPaste_OmitsHeadlessFlagsAndPrompt(t *testing.T) {
 	tmpl := Claude()
-	tmpl.PromptMode = "tmux_paste"
 
-	args := tmpl.BuildArgs("", "/tmp/wt", "claude-opus-4-7")
+	args := tmpl.BuildArgs("", "/tmp/wt", "claude-opus-4-7", "tmux_paste")
 
 	// Must contain --dangerously-skip-permissions.
 	if !containsArg(args, "--dangerously-skip-permissions") {
@@ -46,11 +45,11 @@ func TestClaude_BuildArgs_TmuxPaste_OmitsHeadlessFlagsAndPrompt(t *testing.T) {
 	}
 }
 
-// AC-14b: BuildArgs under PromptMode="arg" (legacy headless mode).
+// AC-14b: BuildArgs under promptMode="arg" (legacy headless mode).
 //
-// Pure unit test: given a claude Template with PromptMode="arg",
-// calling BuildArgs(prompt="hello", workDir="/tmp/wt", model="claude-opus-4-7")
-// MUST return a slice that:
+// Pure unit test: given a claude Template and dispatch-time promptMode="arg",
+// calling BuildArgs(prompt="hello", workDir="/tmp/wt", model="claude-opus-4-7",
+// promptMode="arg") MUST return a slice that:
 //   - contains "--bare"
 //   - contains "--print"
 //   - contains "--output-format" followed immediately by "stream-json"
@@ -62,16 +61,16 @@ func TestClaude_BuildArgs_TmuxPaste_OmitsHeadlessFlagsAndPrompt(t *testing.T) {
 // to today's headless behavior. This pins the contract so the new tmux_paste
 // branch cannot regress the legacy invocation.
 //
-// The closure produced by Claude() captures the inner Template (with
-// PromptMode="tmux_paste"), so the test cannot reach arg-mode by mutating
-// the returned Template's PromptMode field. Instead, the test constructs
-// its own Template with PromptMode="arg" and binds BuildArgs via the
-// package-private buildClaudeArgs helper.
+// Step 02-19b removed the closure-capture wart that previously forced this
+// test to construct its own Template with PromptMode="arg" (the prior
+// closure captured tmpl.PromptMode at construction time, so callers could
+// not flip the mode by mutating the returned Template). With Path B the
+// promptMode flows in as a dispatch-time parameter, so the registry-default
+// Claude() template can serve as the system-under-test directly.
 func TestClaude_BuildArgs_ArgMode_PreservesLegacyHeadlessInvocation(t *testing.T) {
-	tmpl := Template{PromptMode: "arg"}
-	tmpl.BuildArgs = buildClaudeArgs(&tmpl)
+	tmpl := Claude()
 
-	args := tmpl.BuildArgs("hello", "/tmp/wt", "claude-opus-4-7")
+	args := tmpl.BuildArgs("hello", "/tmp/wt", "claude-opus-4-7", "arg")
 
 	// Must contain --bare, --print, --verbose.
 	for _, flag := range []string{"--bare", "--print", "--verbose"} {
