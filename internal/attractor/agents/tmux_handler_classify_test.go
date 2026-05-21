@@ -79,3 +79,55 @@ func TestClassifyWaitResult_PaneExitNonzero_Subtypes(t *testing.T) {
 		})
 	}
 }
+
+// TestClassifyWaitResult_CtxCancelled covers Phase 4 fix #2: when the
+// race loop short-circuits on ctx.Done(), classifyWaitResult maps the
+// CtxCancelled flag onto the new ADR-0004 subtype "engine_cancelled"
+// (transient_infra) with highest precedence over all other signals.
+// Pure-function unit test; the integration counterpart lives in
+// tmux_handler_ctx_cancel_test.go.
+func TestClassifyWaitResult_CtxCancelled(t *testing.T) {
+	t.Run("ctx_cancelled_alone_maps_to_engine_cancelled", func(t *testing.T) {
+		wait := waitForStatusFileResult{CtxCancelled: true}
+		got := classifyWaitResult(wait, 30*time.Second, "claude")
+		if got.Subtype != "engine_cancelled" {
+			t.Errorf("Subtype = %q, want %q", got.Subtype, "engine_cancelled")
+		}
+		if got.FailureClass != "transient_infra" {
+			t.Errorf("FailureClass = %q, want %q", got.FailureClass, "transient_infra")
+		}
+		if !got.EmitMechanism {
+			t.Errorf("EmitMechanism = false, want true")
+		}
+		if got.FailureReason == "" {
+			t.Errorf("FailureReason empty; want non-empty operator-facing reason")
+		}
+	})
+
+	t.Run("ctx_cancelled_wins_over_deadline_exceeded", func(t *testing.T) {
+		// Precedence guard: if cancellation and deadline both happen to be
+		// set, the classifier picks engine_cancelled (cancellation is the
+		// operationally-distinct signal — it tells the operator the run
+		// was interrupted, not that the agent was too slow).
+		wait := waitForStatusFileResult{CtxCancelled: true, DeadlineExceeded: true}
+		got := classifyWaitResult(wait, 30*time.Second, "claude")
+		if got.Subtype != "engine_cancelled" {
+			t.Errorf("Subtype = %q, want %q (CtxCancelled must win precedence)", got.Subtype, "engine_cancelled")
+		}
+	})
+
+	t.Run("ctx_cancelled_wins_over_pane_exit", func(t *testing.T) {
+		// Precedence guard: a pane-exit observed in the same loop iteration
+		// as ctx-cancel is still subordinate — the engine cancelled BEFORE
+		// the pane-exit signal could be acted on.
+		wait := waitForStatusFileResult{
+			CtxCancelled:          true,
+			PanePostPasteDead:     true,
+			PanePostPasteExitCode: 7,
+		}
+		got := classifyWaitResult(wait, 30*time.Second, "claude")
+		if got.Subtype != "engine_cancelled" {
+			t.Errorf("Subtype = %q, want %q (CtxCancelled must win precedence)", got.Subtype, "engine_cancelled")
+		}
+	})
+}

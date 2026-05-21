@@ -673,7 +673,7 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 			beadID = strings.TrimSpace(labels["bead"])
 		}
 	}
-	wait := h.waitForStatusFile(exec, sessionName, beadID, tmpl.BusyIndicators, tmpl.PromptPrefix, time.Now().Add(overallTimeout))
+	wait := h.waitForStatusFile(ctx, exec, sessionName, beadID, tmpl.BusyIndicators, tmpl.PromptPrefix, time.Now().Add(overallTimeout))
 	capturedOutput, _ := h.Tmux.CaptureOutput(sessionName, 0)
 	if stageDir != "" && strings.TrimSpace(capturedOutput) != "" {
 		_ = os.WriteFile(filepath.Join(stageDir, "response.md"), []byte(capturedOutput), 0o644)
@@ -771,7 +771,11 @@ type waitClassification struct {
 // is auditable and testable in isolation from the race loop and the dispatch
 // scaffolding.
 //
-// Precedence order matches the original inline switch:
+// Precedence order:
+//  0. ctx cancelled             → engine_cancelled (Phase 4 fix #2 — new
+//                                 subtype, transient_infra; wins over all
+//                                 other arms because cancellation overrides
+//                                 any concurrent race-loop signal)
 //  1. finalStatus invalid enum  → status_parse_error
 //  2. finalStatus parse error   → status_parse_error
 //  3. finalStatus agent fail    → honor agent payload (NOT a mechanism failure)
@@ -782,6 +786,21 @@ type waitClassification struct {
 func classifyWaitResult(wait waitForStatusFileResult, overallTimeout time.Duration, toolName string) waitClassification {
 	out := waitClassification{MetaExtras: map[string]any{}}
 	switch {
+	case wait.CtxCancelled:
+		// Phase 4 fix #2: engine-initiated cancellation. The race loop saw
+		// ctx.Done() (operator Ctrl-C, supervisor timeout, parent context
+		// cancellation) and short-circuited instead of spinning to the
+		// wall-clock deadline. Classified as transient_infra because the
+		// interruption came from outside the agent/handler, not from a
+		// deterministic agent or REPL failure.
+		//
+		// NEW ADR-0004 subtype "engine_cancelled" — amend ADR-0004 failure-
+		// class table to add a row:
+		//   engine_cancelled → transient_infra (ctx.Done() before completion)
+		out.Subtype = "engine_cancelled"
+		out.FailureClass = "transient_infra"
+		out.FailureReason = fmt.Sprintf("engine cancelled the run before completion signal (tool %q)", toolName)
+		out.EmitMechanism = true
 	case wait.FinalStatusSet && wait.FinalStatus.InvalidEnum:
 		// AC-10d invalid enum.
 		out.Subtype = "status_parse_error"
@@ -846,19 +865,22 @@ func classifyWaitResult(wait waitForStatusFileResult, overallTimeout time.Durati
 	return out
 }
 
-// waitForStatusFileResult captures which of the 5 mutually-exclusive race
+// waitForStatusFileResult captures which of the 6 mutually-exclusive race
 // resolutions won inside waitForStatusFile, plus the data needed for the
 // caller's classification dispatch.
 //
 // Invariants:
 //   - At most one of {FinalStatusSet (sentinel), BeadCloseDetected,
-//     PanePostPasteDead, IdleDetected, DeadlineExceeded} is true on exit, with
-//     the exception that FinalStatusSet may be true alongside PanePostPasteDead
-//     when the sentinel was written just before the pane exited (final-read
-//     hand-off).
-//   - DeadlineExceeded is computed by the helper iff none of the four winning
+//     PanePostPasteDead, IdleDetected, DeadlineExceeded, CtxCancelled} is true
+//     on exit, with the exception that FinalStatusSet may be true alongside
+//     PanePostPasteDead when the sentinel was written just before the pane
+//     exited (final-read hand-off).
+//   - DeadlineExceeded is computed by the helper iff none of the five winning
 //     signals fired before the deadline.
 //   - PanePostPasteExitCode is meaningful only when PanePostPasteDead is true.
+//   - CtxCancelled wins over all other signals when ctx.Done() fires — the
+//     engine cancelled the run (operator Ctrl-C, parent cancellation, etc.)
+//     and the handler must short-circuit instead of spinning to the deadline.
 type waitForStatusFileResult struct {
 	FinalStatus           stageStatusReadOutcome
 	FinalStatusSet        bool
@@ -867,6 +889,7 @@ type waitForStatusFileResult struct {
 	IdleDetected          bool
 	BeadCloseDetected     bool
 	DeadlineExceeded      bool
+	CtxCancelled          bool
 }
 
 // waitForStatusFile runs the 5-condition race loop documented in
@@ -889,13 +912,29 @@ type waitForStatusFileResult struct {
 // Extracted out of runTmuxPasteArm so the race-loop bookkeeping (8 state
 // variables, nested retry branches) lives behind a result-struct boundary
 // instead of leaking into the post-loop classification dispatch.
-func (h *TmuxAgentHandler) waitForStatusFile(exec *engine.Execution, sessionName, beadID string, busyIndicators []string, promptPrefix string, deadline time.Time) waitForStatusFileResult {
+func (h *TmuxAgentHandler) waitForStatusFile(ctx context.Context, exec *engine.Execution, sessionName, beadID string, busyIndicators []string, promptPrefix string, deadline time.Time) waitForStatusFileResult {
 	var (
 		out                 waitForStatusFileResult
 		idlePollCount       int
 		parseErrorRetryDone bool
 	)
-	for time.Now().Before(deadline) {
+	for {
+		// Condition 0 (highest precedence): engine-initiated cancellation.
+		// When the parent context is cancelled (operator Ctrl-C, supervisor
+		// timeout, server shutdown) the handler MUST short-circuit instead
+		// of spinning to the wall-clock deadline. Fires before every other
+		// check so even an already-cancelled ctx exits on the first iteration.
+		select {
+		case <-ctx.Done():
+			out.CtxCancelled = true
+			return out
+		default:
+		}
+		// Condition 5 (deadline): once tripped, fall through to the post-loop
+		// DeadlineExceeded arm — preserves the original control flow.
+		if !time.Now().Before(deadline) {
+			break
+		}
 		// Condition 1: read the sentinel.
 		readout := tryReadStageStatus(exec)
 		if readout.Present {
