@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -105,6 +106,17 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 		if exec != nil {
 			workDir = exec.WorktreeDir
 		}
+		// ADR-0005 R2 UIVersion probe — best-effort drift detection.
+		// When tmpl.UIVersion is pinned, invoke `<Binary> --version` with a
+		// short timeout and compare the trimmed first line of stdout to the
+		// pin. On mismatch emit a NON-FATAL warning event so operators get an
+		// early signal of UI drift between the pinned UIVersion and the
+		// installed CLI. The probe never blocks dispatch: any probe-side
+		// error (binary missing, --version not supported, timeout) is silently
+		// ignored — drift signals are advisory, the real failure surface is
+		// downstream (auth, ready_timeout, pane_exit_nonzero, etc.). The
+		// mismatch event is NOT a row in ADR-0004's failure-class table.
+		emitUIVersionMismatchIfDrifted(ctx, exec, tmpl, env)
 		// Command is the interactive CLI invocation (no prompt argv — the
 		// prompt is delivered later via bracketed paste). For AC-6 the
 		// CreateSession call fails before respawn, so the command's exact
@@ -903,4 +915,73 @@ func buildSessionName(runID, nodeID string) string {
 // shellQuoteSimple wraps a path in single quotes for shell redirection.
 func shellQuoteSimple(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+// emitUIVersionMismatchIfDrifted implements ADR-0005 R2's UIVersion drift
+// probe: invokes `<tmpl.Binary> --version` with a tight timeout, compares the
+// trimmed first line of stdout against tmpl.UIVersion, and on mismatch emits
+// a NON-FATAL `tmux_paste_ui_version_mismatch` warning event to
+// progress.ndjson. Both tmpl.UIVersion empty and probe-side errors (binary
+// missing, --version not supported, timeout) are NO-OPs — drift signals are
+// strictly advisory and MUST NOT short-circuit dispatch. The env map passed
+// to the probe mirrors the env the tmux session will receive so user-supplied
+// version-affecting env vars (e.g. FAKE_CLAUDE_VERSION_STRING in tests, or
+// real version-pinning vars in production) are honored consistently.
+func emitUIVersionMismatchIfDrifted(ctx context.Context, exec *engine.Execution, tmpl *templates.Template, env map[string]string) {
+	if tmpl == nil || strings.TrimSpace(tmpl.UIVersion) == "" {
+		return
+	}
+	if exec == nil || exec.Engine == nil {
+		return
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	cmd := exec_CommandContext(probeCtx, tmpl.Binary, "--version")
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), envMapToSlice(env)...)
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		// Probe-side failure — advisory only, do not block dispatch.
+		return
+	}
+	got := strings.TrimSpace(firstLine(string(out)))
+	if got == "" {
+		return
+	}
+	if got == strings.TrimSpace(tmpl.UIVersion) {
+		return
+	}
+	exec.Engine.AppendProgress(map[string]any{
+		"event":    "tmux_paste_ui_version_mismatch",
+		"expected": tmpl.UIVersion,
+		"got":      got,
+		"tool":     tmpl.Name,
+	})
+}
+
+// exec_CommandContext is a thin alias for os/exec.CommandContext, kept as an
+// indirection so future stubs (e.g. test-only probe injection) can swap it
+// without touching the production call site.
+func exec_CommandContext(ctx context.Context, name string, args ...string) *exec.Cmd {
+	return exec.CommandContext(ctx, name, args...)
+}
+
+// envMapToSlice converts a map[string]string env into the KEY=VALUE slice
+// form expected by os/exec.Cmd.Env.
+func envMapToSlice(env map[string]string) []string {
+	out := make([]string, 0, len(env))
+	for k, v := range env {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+// firstLine returns the substring up to (but not including) the first \n,
+// or the whole string if no newline is present.
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
 }

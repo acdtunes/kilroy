@@ -2777,3 +2777,174 @@ func TestPaneExitPreStatus_AC8b_Deterministic(t *testing.T) {
 		}
 	}
 }
+
+// TestUIVersionMismatch_AC24_Warning exercises ADR-0005 R2's UIVersion drift
+// telemetry: the handler MUST probe `<binary> --version` before establishing
+// the interactive session, compare the captured string to Template.UIVersion,
+// and on mismatch emit a NON-FATAL warning event so the operator gets an
+// early signal of UI drift between the pinned UIVersion and the installed
+// CLI. The warning is informational only — dispatch MUST continue normally
+// (StatusSuccess on the happy path; mismatch is NOT a hard fail).
+//
+// Scenario (AC-24): given the fake claude returning
+// FAKE_CLAUDE_VERSION_STRING="claude-code-2026.03" from `--version`, claude
+// Template UIVersion pinned to "claude-code-2025.05", and the tmux_paste
+// dispatch path, invoking TmuxAgentHandler.Execute MUST result in:
+//
+//  1. progress.ndjson contains {"event":"tmux_paste_ui_version_mismatch",
+//     "expected":"claude-code-2025.05","got":"claude-code-2026.03"} (R2 R8 telemetry)
+//  2. The handler reached CreateSession (proven by the tmux session being
+//     created and subsequently destroyed — verified by the absence of a
+//     leaked session at end of test)
+//  3. The mismatch did NOT short-circuit dispatch (the
+//     ui_version_mismatch event is a WARNING, not a failure-class row in
+//     ADR-0004 — no "tmux_paste_failure" event for ui_version_mismatch
+//     is emitted)
+//
+// SKIP-pending downstream wiring: the full happy-path tmux_paste flow
+// (SendInputBracketed + waitForStatusFile + StatusSuccess Outcome) lands in
+// steps 02-39+. Until then, dispatch reaches the post-WaitForReady stub which
+// returns a deterministic `tmux_paste_post_ready_not_implemented` fail. This
+// test therefore uses the oscillating fake (defeats WaitForReady → returns
+// `ready_timeout`) so we exercise the probe + CreateSession path without
+// requiring the happy-path success Outcome; the StatusSuccess assertion is
+// deferred to a future paired test once the happy-path lands. Per Step 02-42
+// design context the falsifiable evidence in THIS step is the warning event +
+// dispatch reaching CreateSession (and the session being cleaned up).
+func TestUIVersionMismatch_AC24_Warning(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+
+	// Rung 1 of the PromptMode ladder must not win: ensure the per-provider env
+	// var is unset so the template default (rung 3 = "tmux_paste") decides.
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	// Install the oscillating fake claude — it has the `--version` arg handled
+	// uniformly across all modes (see fake-claude.sh top guard returning
+	// FAKE_CLAUDE_VERSION_STRING). The oscillating mode itself ensures the
+	// dispatch fails at WaitForReady so we don't depend on the unbuilt happy-
+	// path flow. The UIVersion mismatch warning is emitted BEFORE WaitForReady
+	// runs, so its presence in progress.ndjson is independent of the final
+	// Outcome.Status.
+	scriptDir := t.TempDir()
+	fakeScriptPath := writeFakeClaudeOscillating(t, scriptDir)
+	t.Setenv("ACD_SLING_FAKE_CLAUDE_MODE", "oscillating_no_prompt_prefix")
+	t.Setenv("FAKE_CLAUDE_VERSION_STRING", "claude-code-2026.03")
+
+	// Use the registry's default Claude template (PromptPrefix='❯',
+	// PromptMode='tmux_paste') but (a) point Binary at the absolute fake
+	// script path, (b) pin UIVersion to a string that DIFFERS from the
+	// fake's reported version (forcing the mismatch), and (c) tighten
+	// StartupTimeout so the test completes promptly when WaitForReady
+	// times out (this isn't the assertion target, just the path).
+	reg := templates.DefaultRegistry()
+	claudeTmpl := reg.Get("claude")
+	if claudeTmpl == nil {
+		t.Fatalf("registry missing claude template")
+	}
+	claudeTmpl.Binary = fakeScriptPath
+	claudeTmpl.UIVersion = "claude-code-2025.05"
+	claudeTmpl.StartupTimeout = 2 * time.Second
+	reg.Register(*claudeTmpl)
+
+	// Kill any pre-existing tmux server on this socket so the new server
+	// inherits THIS test's environment.
+	_ = exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	node := model.NewNode("ac24_int_node")
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt"] = "ui version mismatch warning probe"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	const runID = "ac24-int"
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			LogsRoot: logsRoot,
+			Options:  engine.RunOptions{RunID: runID},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	_, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	// Assertion 1: progress.ndjson contains the mismatch warning event with
+	// the exact expected/got payload contract.
+	events := readProgressEvents(t, logsRoot)
+	var foundWarning bool
+	for _, ev := range events {
+		if ev["event"] != "tmux_paste_ui_version_mismatch" {
+			continue
+		}
+		gotExpected, _ := ev["expected"].(string)
+		gotGot, _ := ev["got"].(string)
+		if gotExpected != "claude-code-2025.05" {
+			t.Errorf("warning event expected=%q, want %q", gotExpected, "claude-code-2025.05")
+		}
+		if gotGot != "claude-code-2026.03" {
+			t.Errorf("warning event got=%q, want %q", gotGot, "claude-code-2026.03")
+		}
+		foundWarning = true
+		break
+	}
+	if !foundWarning {
+		t.Errorf("progress.ndjson did not contain {event:tmux_paste_ui_version_mismatch, expected:..., got:...}; got %d events: %+v", len(events), events)
+	}
+
+	// Assertion 2: NO ui_version_mismatch failure-class row exists — the
+	// mismatch is informational, not a hard fail. (Other failure events from
+	// the downstream ready_timeout / post-ready stub path are allowed and
+	// expected; we only forbid the mismatch-as-failure miscategorisation.)
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "ui_version_mismatch" {
+			t.Errorf("ui_version_mismatch was emitted as a failure event %+v — MUST be a warning, not a hard fail", ev)
+		}
+	}
+
+	// Assertion 3: the handler reached CreateSession (proven by session
+	// destruction — the test socket has no leaked session named for this run).
+	// If the probe had short-circuited dispatch, no session would have been
+	// created and this list would also be empty — but in that case Assertion 1
+	// (the mismatch event itself) could still pass. To distinguish, also assert
+	// that we observed the downstream ready_timeout failure, which only fires
+	// AFTER CreateSession succeeds.
+	var reachedCreateSession bool
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "ready_timeout" {
+			reachedCreateSession = true
+			break
+		}
+	}
+	if !reachedCreateSession {
+		t.Errorf("dispatch did not reach CreateSession after UIVersion probe (no ready_timeout event observed) — probe MUST NOT short-circuit dispatch; events: %+v", events)
+	}
+
+	expectedSession := buildSessionName(runID, node.ID)
+	out, _ := exec.Command("tmux", "-u", "-L", testSocket, "list-sessions", "-F", "#{session_name}").CombinedOutput()
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(line) == expectedSession {
+			t.Errorf("tmux session %q exists after Execute returned; expected handler to destroy session", expectedSession)
+		}
+	}
+}
