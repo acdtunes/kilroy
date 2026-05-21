@@ -127,603 +127,7 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 	case "arg":
 		// Legacy code path below — fall through unchanged.
 	case "tmux_paste":
-		// Incremental tmux_paste branch. Step 02-20 lands the first real
-		// primitive (CreateSession) and its failure-class row from ADR-0004
-		// (`create_session_failed → transient_infra`). Subsequent steps
-		// layer WaitForReady, SendInputBracketed, and the status-file race
-		// on top of the post-CreateSession success path below.
-		runID := ""
-		if exec != nil && exec.Engine != nil {
-			runID = exec.Engine.Options.RunID
-		}
-		sessionName := buildSessionName(runID, node.ID)
-		env := buildTmuxAgentEnv(tmpl, exec, node.ID)
-		workDir := ""
-		if exec != nil {
-			workDir = exec.WorktreeDir
-		}
-		// ADR-0005 R2 UIVersion probe — best-effort drift detection.
-		// When tmpl.UIVersion is pinned, invoke `<Binary> --version` with a
-		// short timeout and compare the trimmed first line of stdout to the
-		// pin. On mismatch emit a NON-FATAL warning event so operators get an
-		// early signal of UI drift between the pinned UIVersion and the
-		// installed CLI. The probe never blocks dispatch: any probe-side
-		// error (binary missing, --version not supported, timeout) is silently
-		// ignored — drift signals are advisory, the real failure surface is
-		// downstream (auth, ready_timeout, pane_exit_nonzero, etc.). The
-		// mismatch event is NOT a row in ADR-0004's failure-class table.
-		emitUIVersionMismatchIfDrifted(ctx, exec, tmpl, env)
-		// Command is the interactive CLI invocation (no prompt argv — the
-		// prompt is delivered later via bracketed paste). For AC-6 the
-		// CreateSession call fails before respawn, so the command's exact
-		// shape never matters for this failure-class row; it only matters
-		// for the success path that subsequent steps wire in. We force the
-		// dispatch-time promptMode through BuildCommandWithMode so claude's
-		// BuildArgs picks the tmux_paste branch (no --print, no trailing
-		// prompt) regardless of tmpl.PromptMode field state — same wiring
-		// fix as the legacy path below (see ADDENDUM-arg-effective-mode-routing.md).
-		modelID := strings.TrimSpace(node.Attr("llm_model", ""))
-		command := tmpl.BuildCommandWithMode("", workDir, modelID, effectiveMode)
-		if _, err := h.Tmux.CreateSession(sessionName, workDir, command, env); err != nil {
-			failureReason := fmt.Sprintf("create tmux session: %v", err)
-			if exec != nil && exec.Engine != nil {
-				exec.Engine.AppendProgress(map[string]any{
-					"event":   "tmux_paste_failure",
-					"subtype": "create_session_failed",
-					"node_id": node.ID,
-					"tool":    toolName,
-					"session": sessionName,
-					"error":   err.Error(),
-				})
-			}
-			return runtime.Outcome{
-				Status:        runtime.StatusFail,
-				FailureReason: failureReason,
-				Meta: map[string]any{
-					"failure_class":   "transient_infra",
-					"failure_subtype": "create_session_failed",
-				},
-				ContextUpdates: map[string]any{
-					"failure_class": "transient_infra",
-					"last_stage":    node.ID,
-				},
-			}, nil
-		}
-		// CreateSession succeeded — run the R2 readiness probe (ADR-0005).
-		// PRIMARY signal: PromptPrefix appears within StartupTimeout.
-		// SECONDARY signal (fallback): pane content stable for
-		// secondaryStableThreshold consecutive polls of secondaryPollInterval.
-		// ONLY when BOTH exhaust do we hard-fail with `ready_timeout`
-		// (ADR-0004 row: ready_timeout → transient_infra). On timeout the
-		// handler MUST DestroySession so an oscillating agent process does
-		// not leak into the test/host environment.
-		startupTimeout := tmpl.StartupTimeout
-		if startupTimeout <= 0 {
-			startupTimeout = defaultStartupTimeout
-		}
-		primaryErr := h.Tmux.WaitForReady(ctx, sessionName, tmpl.PromptPrefix, startupTimeout)
-		if primaryErr != nil {
-			// PRIMARY signal exhausted — try R2 secondary fallback.
-			secondaryErr := h.Tmux.WaitForPaneStable(ctx, sessionName, secondaryStableThreshold, secondaryPollInterval)
-			if secondaryErr != nil {
-				// Both signals exhausted → hard-fail with ready_timeout
-				// (ADR-0004 transient_infra row). Tear down the session
-				// before returning so the agent process does not leak.
-				failureReason := fmt.Sprintf("tmux_paste readiness timeout for tool %q: primary=%v; secondary=%v", toolName, primaryErr, secondaryErr)
-				if exec != nil && exec.Engine != nil {
-					exec.Engine.AppendProgress(map[string]any{
-						"event":           "tmux_paste_failure",
-						"subtype":         "ready_timeout",
-						"node_id":         node.ID,
-						"tool":            toolName,
-						"session":         sessionName,
-						"primary_error":   primaryErr.Error(),
-						"secondary_error": secondaryErr.Error(),
-					})
-				}
-				_ = h.Tmux.DestroySession(sessionName)
-				return runtime.Outcome{
-					Status:        runtime.StatusFail,
-					FailureReason: failureReason,
-					Meta: map[string]any{
-						"failure_class":   "transient_infra",
-						"failure_subtype": "ready_timeout",
-					},
-					ContextUpdates: map[string]any{
-						"failure_class": "transient_infra",
-						"last_stage":    node.ID,
-					},
-				}, nil
-			}
-			// AC-25 (ADR-0005 R2): PRIMARY signal exhausted but SECONDARY
-			// "pane stable" signal latched. The readiness probe succeeded via
-			// the fallback path — emit a NON-FATAL telemetry event so
-			// operators see readiness drift early (the installed CLI did not
-			// print the configured PromptPrefix). Informational only —
-			// dispatch proceeds normally, the event is NOT a row in ADR-0004.
-			if exec != nil && exec.Engine != nil {
-				exec.Engine.AppendProgress(map[string]any{
-					"event":         "tmux_paste_readiness_degraded",
-					"reason":        "prompt_prefix_not_seen",
-					"node_id":       node.ID,
-					"tool":          toolName,
-					"session":       sessionName,
-					"primary_error": primaryErr.Error(),
-				})
-			}
-		}
-		// Readiness probe succeeded (primary OR secondary). Before proceeding
-		// to the rest of the tmux_paste pipeline (SendInputBracketed,
-		// waitForStatusFile, cleanup — steps 02-25+), watch briefly for a
-		// near-immediate pane crash. A common failure mode is a TUI that
-		// prints its prompt prefix (satisfying WaitForReady) then crashes
-		// within ~1s due to broken auth / bad flag / missing config. ADR-0004
-		// classifies this as deterministic / pane_exit_nonzero.
-		paneExitDeadline := time.Now().Add(paneExitGraceWindow)
-		paneDead := false
-		for time.Now().Before(paneExitDeadline) {
-			if h.Tmux.CheckHealth(sessionName) == tmux.PaneDead {
-				paneDead = true
-				break
-			}
-			time.Sleep(paneExitPollCadence)
-		}
-		if paneDead {
-			exitCode := h.Tmux.PaneExitStatus(sessionName)
-			// Before classifying the pane exit as a failure, check whether the
-			// status sentinel file was written. This is a minimal subset of
-			// step 02-25's `waitForStatusFile` race loop — specifically, the
-			// "pane already exited && sentinel present → success" arm
-			// (condition 1 ∩ condition 4 of ADDENDUM-handler-race-loop.md).
-			// AC-8b proves the contract for sentinel-absent clean exits is
-			// preserved: when KILROY_STAGE_STATUS_PATH is missing, this check
-			// returns "" and we fall through to pane_exit_pre_status as before.
-			if exitCode == 0 {
-				preExitStatus := tryReadStageStatus(exec)
-				if preExitStatus.Present && !preExitStatus.ParseError && !preExitStatus.InvalidEnum && strings.EqualFold(preExitStatus.Status, "success") {
-					capturedOutput, _ := h.Tmux.CaptureOutput(sessionName, 0)
-					stageDir := ""
-					if exec != nil && exec.LogsRoot != "" {
-						stageDir = filepath.Join(exec.LogsRoot, node.ID)
-						_ = os.MkdirAll(stageDir, 0o755)
-						if strings.TrimSpace(capturedOutput) != "" {
-							_ = os.WriteFile(filepath.Join(stageDir, "response.md"), []byte(capturedOutput), 0o644)
-						}
-					}
-					_ = h.Tmux.DestroySession(sessionName)
-					if exec != nil && exec.Engine != nil {
-						exec.Engine.AppendProgress(map[string]any{
-							"event":      "tmux_paste_success",
-							"subtype":    "sentinel_success",
-							"node_id":    node.ID,
-							"tool":       toolName,
-							"session":    sessionName,
-							"exit_code":  exitCode,
-							"output_len": len(capturedOutput),
-						})
-					}
-					return runtime.Outcome{
-						Status: runtime.StatusSuccess,
-						Notes:  fmt.Sprintf("agent completed via tmux_paste (%s)", toolName),
-						ContextUpdates: map[string]any{
-							"last_stage":    node.ID,
-							"last_response": engine.Truncate(capturedOutput, 200),
-						},
-					}, nil
-				}
-			}
-			// Branch on exit code to distinguish two deterministic failures
-			// classified by ADR-0004 with distinct subtypes for operator
-			// triage:
-			//   - exitCode > 0  → pane_exit_nonzero  (AC-8:  crashed)
-			//   - exitCode == 0 → pane_exit_pre_status (AC-8b: clean exit
-			//                     without writing the status sentinel).
-			// Both fail the same row's pre-status-sentinel guard — a TUI
-			// that prints its prompt then exits without producing
-			// KILROY_STAGE_STATUS_PATH is NOT success, regardless of exit
-			// code. Distinguishing the subtypes lets operators tell a
-			// crashing provider from one that bailed silently (no TTY,
-			// missing config, help banner, etc.).
-			subtype := "pane_exit_pre_status"
-			if exitCode > 0 {
-				subtype = "pane_exit_nonzero"
-			}
-			failureReason := fmt.Sprintf("pane process exited with code %d before status sentinel (tool %q)", exitCode, toolName)
-			if exec != nil && exec.Engine != nil {
-				exec.Engine.AppendProgress(map[string]any{
-					"event":     "tmux_paste_failure",
-					"subtype":   subtype,
-					"node_id":   node.ID,
-					"tool":      toolName,
-					"session":   sessionName,
-					"exit_code": exitCode,
-				})
-			}
-			_ = h.Tmux.DestroySession(sessionName)
-			return runtime.Outcome{
-				Status:        runtime.StatusFail,
-				FailureReason: failureReason,
-				Meta: map[string]any{
-					"failure_class":   "deterministic",
-					"failure_subtype": subtype,
-					"exit_code":       exitCode,
-				},
-				ContextUpdates: map[string]any{
-					"failure_class": "deterministic",
-					"last_stage":    node.ID,
-				},
-			}, nil
-		}
-		// No pane-exit race observed → the pane is still alive after the
-		// readiness probe. Before sending the real prompt, optionally run the
-		// ADR-0005 R6 REPL-readiness probe (gated on tmpl.EnableReadyProbe).
-		// WaitForReady proved the PromptPrefix appeared in the pane, but the
-		// REPL may still be looking at a stale buffer (prompt printed before
-		// input parser wired). ProbeREPLReadiness sends Space+BSpace via
-		// direct send-keys and verifies the pane snapshot is unchanged after
-		// the round trip — a correctly-functioning REPL performs the standard
-		// "\b \b" cancel-and-overwrite dance, leaving content identical under
-		// ansi normalization. Divergence (visible artifact remains) classifies
-		// as deterministic / unknown_repl_state per ADR-0005 R6 + ADR-0004.
-		// The probe MUST run BEFORE SendInputBracketed so the real prompt is
-		// never delivered to a broken REPL — the negative-path contract is
-		// that no prompt content reaches the pane on probe failure.
-		if tmpl.EnableReadyProbe {
-			if probeErr := tmux.ProbeREPLReadiness(h.Tmux, sessionName, tmux.AnsiNormalize); probeErr != nil {
-				failureReason := fmt.Sprintf("REPL readiness probe failed for tool %q: %v", toolName, probeErr)
-				if exec != nil && exec.Engine != nil {
-					exec.Engine.AppendProgress(map[string]any{
-						"event":   "tmux_paste_failure",
-						"subtype": "unknown_repl_state",
-						"node_id": node.ID,
-						"tool":    toolName,
-						"session": sessionName,
-						"error":   probeErr.Error(),
-					})
-				}
-				_ = h.Tmux.DestroySession(sessionName)
-				return runtime.Outcome{
-					Status:        runtime.StatusFail,
-					FailureReason: failureReason,
-					Meta: map[string]any{
-						"failure_class":   "deterministic",
-						"failure_subtype": "unknown_repl_state",
-					},
-					ContextUpdates: map[string]any{
-						"failure_class": "deterministic",
-						"last_stage":    node.ID,
-					},
-				}, nil
-			}
-		}
-		// Send the prompt via bracketed paste (ADR-0005 R5) and wait for the
-		// agent to write the status sentinel. This is a minimal forward-port
-		// of step 02-25's full `waitForStatusFile` race loop (per
-		// ADDENDUM-handler-race-loop.md) — specifically, the "send prompt →
-		// wait for sentinel-or-pane-exit" arm. The full race (including
-		// bd-secondary signal, idle_no_sentinel, overall timeout
-		// classification) lands in 02-25; here we only need enough to let
-		// the AC-19c paired integration prove the dispatch + paste round-trip
-		// against a fake claude that exits cleanly after receiving the paste.
-		prompt := strings.TrimSpace(node.Prompt())
-		if prompt == "" {
-			prompt = node.Label()
-		}
-		if wtPreamble := strings.TrimSpace(engine.BuildWorktreeContextPreamble(workDir)); wtPreamble != "" {
-			if strings.TrimSpace(prompt) == "" {
-				prompt = wtPreamble
-			} else {
-				prompt = wtPreamble + "\n\n" + strings.TrimSpace(prompt)
-			}
-		}
-		stageDir := ""
-		if exec != nil && exec.LogsRoot != "" {
-			stageDir = filepath.Join(exec.LogsRoot, node.ID)
-			_ = os.MkdirAll(stageDir, 0o755)
-			_ = os.WriteFile(filepath.Join(stageDir, "prompt.md"), []byte(prompt), 0o644)
-		}
-		if pasteErr := h.Tmux.SendInputBracketed(sessionName, prompt); pasteErr != nil {
-			if exec != nil && exec.Engine != nil {
-				exec.Engine.AppendProgress(map[string]any{
-					"event":   "tmux_paste_failure",
-					"subtype": "send_paste_failed",
-					"node_id": node.ID,
-					"tool":    toolName,
-					"session": sessionName,
-					"error":   pasteErr.Error(),
-				})
-			}
-			_ = h.Tmux.DestroySession(sessionName)
-			return runtime.Outcome{
-				Status:        runtime.StatusFail,
-				FailureReason: fmt.Sprintf("send bracketed paste to tmux session %q: %v", sessionName, pasteErr),
-				Meta: map[string]any{
-					"failure_class":   "transient_infra",
-					"failure_subtype": "send_paste_failed",
-				},
-				ContextUpdates: map[string]any{
-					"failure_class": "transient_infra",
-					"last_stage":    node.ID,
-				},
-			}, nil
-		}
-		// Signal EOF to the agent process so CLIs that read stdin with `cat`
-		// or similar can exit cleanly after consuming the paste. tmux's
-		// `send-keys C-d` sends 0x04 (EOT). Without this, AC-19c-style fakes
-		// that block on `cat` would hang until the overall timeout fires.
-		// Real TUIs (claude/codex/gemini) ignore stray C-d after a paste
-		// because they consume input via PTY events, not raw stdin reads, so
-		// this is safe.
-		_ = h.Tmux.SendKeys(sessionName, "C-d")
-		// Race loop (waitForStatusFile) — see ADDENDUM-handler-race-loop.md.
-		// Each iteration considers 5 mutually exclusive resolutions:
-		//   1. sentinel present + parses        → success / fail per payload
-		//   2. bd show <bead> reports closed    → success (no sentinel needed)
-		//   3. idle without sentinel            → deterministic / sentinel_missing
-		//   4. pane process exit                → pane_exit_{nonzero,pre_status}
-		//   5. overall deadline exceeded        → transient_infra / overall_timeout
-		// Plus: parse errors retry once after 100ms (ADR-0002 atomic-write
-		// retry policy); after retry still failing → status_parse_error.
-		// Tuning constants live at package scope so the whole timing budget
-		// is auditable in one place.
-		overallTimeout := h.Timeout
-		if overallTimeout <= 0 || overallTimeout > sentinelMaxWait {
-			overallTimeout = sentinelMaxWait
-		}
-		sentinelDeadline := time.Now().Add(overallTimeout)
-		// Bead-id is the secondary completion signal per ADDENDUM condition 2.
-		// Pulled from exec.Engine.Options.Labels["bead"] when present; absent
-		// → secondary signal gracefully skipped.
-		beadID := ""
-		if exec != nil && exec.Engine != nil {
-			if labels := exec.Engine.Options.Labels; labels != nil {
-				beadID = strings.TrimSpace(labels["bead"])
-			}
-		}
-		var (
-			finalStatus           stageStatusReadOutcome
-			finalStatusSet        bool
-			panePostPasteDead     bool
-			panePostPasteExitCode int
-			idlePollCount         int
-			idleDetected          bool
-			parseErrorRetryDone   bool
-			beadCloseDetected     bool
-			deadlineExceeded      bool
-		)
-		// Configure prompt-prefix probe used for idle detection (condition 3).
-		// Idle = consecutive polls where the pane shows PromptPrefix and no
-		// busy indicators, and no sentinel has appeared. The probe is cheap
-		// (one capture-pane per poll) so we run it inline.
-		busyIndicators := tmpl.BusyIndicators
-		promptPrefix := tmpl.PromptPrefix
-		for time.Now().Before(sentinelDeadline) {
-			// Condition 1: read the sentinel.
-			readout := tryReadStageStatus(exec)
-			if readout.Present {
-				if readout.ParseError {
-					// AC-10 retry once after 100ms before classifying.
-					if !parseErrorRetryDone {
-						parseErrorRetryDone = true
-						time.Sleep(parseErrorRetryBackoff)
-						retry := tryReadStageStatus(exec)
-						if retry.Present && !retry.ParseError {
-							finalStatus = retry
-							finalStatusSet = true
-							break
-						}
-						// Still bad after retry — record and break with parse error.
-						finalStatus = retry
-						if !finalStatus.Present {
-							finalStatus = readout
-						}
-						finalStatusSet = true
-						break
-					}
-					// Already retried once; record and break.
-					finalStatus = readout
-					finalStatusSet = true
-					break
-				}
-				if readout.InvalidEnum {
-					// AC-10d invalid enum → treat as parse error, retry once.
-					if !parseErrorRetryDone {
-						parseErrorRetryDone = true
-						time.Sleep(parseErrorRetryBackoff)
-						retry := tryReadStageStatus(exec)
-						if retry.Present && !retry.ParseError && !retry.InvalidEnum {
-							finalStatus = retry
-							finalStatusSet = true
-							break
-						}
-					}
-					finalStatus = readout
-					finalStatusSet = true
-					break
-				}
-				finalStatus = readout
-				finalStatusSet = true
-				break
-			}
-			// Condition 2: bd-close secondary signal (graceful skip if no beadID).
-			if beadID != "" {
-				if status, ok := tryReadBeadStatus(beadID); ok && strings.EqualFold(status, "closed") {
-					beadCloseDetected = true
-					break
-				}
-			}
-			// Condition 4: pane process exit.
-			if h.Tmux.CheckHealth(sessionName) == tmux.PaneDead {
-				panePostPasteDead = true
-				panePostPasteExitCode = h.Tmux.PaneExitStatus(sessionName)
-				// Sentinel may have been written just before exit; final read.
-				retry := tryReadStageStatus(exec)
-				if retry.Present && !retry.ParseError && !retry.InvalidEnum {
-					finalStatus = retry
-					finalStatusSet = true
-				}
-				break
-			}
-			// Condition 3: idle detection (only if no sentinel yet). Pane
-			// shows PromptPrefix and no busy indicator for N consecutive
-			// polls → declare idle and break with sentinel_missing.
-			lines, _ := h.Tmux.CaptureLines(sessionName, 30)
-			if hasBusyIndicatorLines(lines, busyIndicators) {
-				idlePollCount = 0
-			} else if promptPrefix != "" && hasPromptPrefixLines(lines, promptPrefix) {
-				idlePollCount++
-				if idlePollCount >= idleConsecutivePollLimit {
-					idleDetected = true
-					break
-				}
-			} else {
-				idlePollCount = 0
-			}
-			time.Sleep(sentinelPollInterval)
-		}
-		if !finalStatusSet && !panePostPasteDead && !idleDetected && !beadCloseDetected {
-			deadlineExceeded = true
-		}
-		capturedOutput, _ := h.Tmux.CaptureOutput(sessionName, 0)
-		if stageDir != "" && strings.TrimSpace(capturedOutput) != "" {
-			_ = os.WriteFile(filepath.Join(stageDir, "response.md"), []byte(capturedOutput), 0o644)
-		}
-		_ = h.Tmux.DestroySession(sessionName)
-		// === Resolution dispatch ===
-		// Success arms first.
-		if beadCloseDetected {
-			if exec != nil && exec.Engine != nil {
-				exec.Engine.AppendProgress(map[string]any{
-					"event":   "tmux_paste_completion_via_bead_close",
-					"subtype": "bead_close",
-					"node_id": node.ID,
-					"tool":    toolName,
-					"session": sessionName,
-					"bead_id": beadID,
-				})
-			}
-			return runtime.Outcome{
-				Status: runtime.StatusSuccess,
-				Notes:  fmt.Sprintf("agent completed via tmux_paste (bd-close fallback) (%s)", toolName),
-				ContextUpdates: map[string]any{
-					"last_stage":    node.ID,
-					"last_response": engine.Truncate(capturedOutput, 200),
-				},
-			}, nil
-		}
-		if finalStatusSet && !finalStatus.ParseError && !finalStatus.InvalidEnum && strings.EqualFold(finalStatus.Status, "success") {
-			if exec != nil && exec.Engine != nil {
-				exec.Engine.AppendProgress(map[string]any{
-					"event":      "tmux_paste_success",
-					"subtype":    "sentinel_success",
-					"node_id":    node.ID,
-					"tool":       toolName,
-					"session":    sessionName,
-					"output_len": len(capturedOutput),
-				})
-			}
-			return runtime.Outcome{
-				Status: runtime.StatusSuccess,
-				Notes:  fmt.Sprintf("agent completed via tmux_paste (%s)", toolName),
-				ContextUpdates: map[string]any{
-					"last_stage":    node.ID,
-					"last_response": engine.Truncate(capturedOutput, 200),
-				},
-			}, nil
-		}
-		// Failure arms — classify per ADR-0004.
-		var (
-			subtype        string
-			failureClass   string
-			failureReason  string
-			emitMechanism  bool // true → emit tmux_paste_failure event
-			metaExtras     = map[string]any{}
-		)
-		switch {
-		case finalStatusSet && finalStatus.InvalidEnum:
-			// AC-10d invalid enum.
-			subtype = "status_parse_error"
-			failureClass = "deterministic"
-			failureReason = fmt.Sprintf("agent sentinel contained invalid status value %q for tool %q", finalStatus.Status, toolName)
-			emitMechanism = true
-		case finalStatusSet && finalStatus.ParseError:
-			// AC-10 / AC-10c persistent parse error.
-			subtype = "status_parse_error"
-			failureClass = "deterministic"
-			failureReason = fmt.Sprintf("agent sentinel did not parse as JSON or was missing required status field for tool %q", toolName)
-			emitMechanism = true
-		case finalStatusSet && (strings.EqualFold(finalStatus.Status, "fail") || strings.EqualFold(finalStatus.Status, "failure")):
-			// AC-10e / AC-10f agent-reported fail. NOT a mechanism failure;
-			// no tmux_paste_failure event. Honor agent payload.
-			subtype = strings.TrimSpace(finalStatus.FailureSubtype)
-			failureClass = strings.TrimSpace(finalStatus.FailureClass)
-			if failureClass == "" {
-				failureClass = "deterministic"
-			}
-			if reason := strings.TrimSpace(finalStatus.FailureReason); reason != "" {
-				failureReason = reason
-			} else {
-				failureReason = fmt.Sprintf("agent reported %s without a failure_reason (tool %q)", strings.ToLower(finalStatus.Status), toolName)
-			}
-			emitMechanism = false
-		case panePostPasteDead:
-			if panePostPasteExitCode > 0 {
-				subtype = "pane_exit_nonzero"
-			} else {
-				subtype = "pane_exit_pre_status"
-			}
-			failureClass = "deterministic"
-			failureReason = fmt.Sprintf("pane process exited with code %d before producing a success sentinel (tool %q)", panePostPasteExitCode, toolName)
-			emitMechanism = true
-			metaExtras["exit_code"] = panePostPasteExitCode
-		case idleDetected:
-			// AC-9 sentinel_missing.
-			subtype = "sentinel_missing"
-			failureClass = "deterministic"
-			failureReason = fmt.Sprintf("agent went idle without producing the status sentinel (tool %q)", toolName)
-			emitMechanism = true
-		case deadlineExceeded:
-			// AC-11 overall_timeout — pane still alive at deadline.
-			subtype = "overall_timeout"
-			failureClass = "transient_infra"
-			failureReason = fmt.Sprintf("overall handler deadline (%s) exceeded before completion signal (tool %q)", overallTimeout, toolName)
-			emitMechanism = true
-		default:
-			// Defensive fallback — should not be reachable.
-			subtype = "sentinel_missing"
-			failureClass = "deterministic"
-			failureReason = fmt.Sprintf("waitForStatusFile race exited without classification for tool %q", toolName)
-			emitMechanism = true
-		}
-		if emitMechanism && exec != nil && exec.Engine != nil {
-			event := map[string]any{
-				"event":   "tmux_paste_failure",
-				"subtype": subtype,
-				"node_id": node.ID,
-				"tool":    toolName,
-				"session": sessionName,
-			}
-			if v, ok := metaExtras["exit_code"]; ok {
-				event["exit_code"] = v
-			}
-			exec.Engine.AppendProgress(event)
-		}
-		meta := map[string]any{
-			"failure_class":   failureClass,
-			"failure_subtype": subtype,
-		}
-		for k, v := range metaExtras {
-			meta[k] = v
-		}
-		return runtime.Outcome{
-			Status:        runtime.StatusFail,
-			FailureReason: failureReason,
-			Meta:          meta,
-			ContextUpdates: map[string]any{
-				"failure_class": failureClass,
-				"last_stage":    node.ID,
-			},
-		}, nil
+		return h.runTmuxPasteArm(ctx, exec, node, tmpl, toolName, effectiveMode)
 	default:
 		// Unknown PromptMode — defensive hard fail (ADR-0004
 		// `unknown_prompt_mode`, deterministic). No tmux session has been
@@ -751,6 +155,8 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 			},
 		}, nil
 	}
+
+	// === Legacy arg-mode path ===
 
 	// Build prompt from node attributes.
 	prompt := strings.TrimSpace(node.Prompt())
@@ -957,6 +363,582 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 		ContextUpdates: map[string]any{
 			"last_stage":    node.ID,
 			"last_response": engine.Truncate(output, 200),
+		},
+	}, nil
+}
+
+// runTmuxPasteArm executes the ADR-0005 tmux_paste branch end-to-end:
+// CreateSession + UIVersion-drift probe + WaitForReady (PRIMARY) + R2
+// secondary stable-pane fallback + post-readiness pane-exit grace window +
+// optional R6 REPL-readiness probe + bracketed paste + the 5-condition
+// waitForStatusFile race loop + Outcome classification per ADR-0004.
+//
+// Extracted out of Execute so the dispatcher reads as a small switch and the
+// 600+ LOC tmux_paste pipeline lives as a single auditable method. Body
+// preserved byte-identical (apart from indentation) — same telemetry events,
+// same failure subtypes, same timing constants, same exit-code mapping.
+func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Execution, node *model.Node, tmpl *templates.Template, toolName string, effectiveMode string) (runtime.Outcome, error) {
+	runID := ""
+	if exec != nil && exec.Engine != nil {
+		runID = exec.Engine.Options.RunID
+	}
+	sessionName := buildSessionName(runID, node.ID)
+	env := buildTmuxAgentEnv(tmpl, exec, node.ID)
+	workDir := ""
+	if exec != nil {
+		workDir = exec.WorktreeDir
+	}
+	// ADR-0005 R2 UIVersion probe — best-effort drift detection.
+	// When tmpl.UIVersion is pinned, invoke `<Binary> --version` with a
+	// short timeout and compare the trimmed first line of stdout to the
+	// pin. On mismatch emit a NON-FATAL warning event so operators get an
+	// early signal of UI drift between the pinned UIVersion and the
+	// installed CLI. The probe never blocks dispatch: any probe-side
+	// error (binary missing, --version not supported, timeout) is silently
+	// ignored — drift signals are advisory, the real failure surface is
+	// downstream (auth, ready_timeout, pane_exit_nonzero, etc.). The
+	// mismatch event is NOT a row in ADR-0004's failure-class table.
+	emitUIVersionMismatchIfDrifted(ctx, exec, tmpl, env)
+	// Command is the interactive CLI invocation (no prompt argv — the
+	// prompt is delivered later via bracketed paste). We force the
+	// dispatch-time promptMode through BuildCommandWithMode so claude's
+	// BuildArgs picks the tmux_paste branch (no --print, no trailing
+	// prompt) regardless of tmpl.PromptMode field state — same wiring
+	// fix as the legacy path (see ADDENDUM-arg-effective-mode-routing.md).
+	modelID := strings.TrimSpace(node.Attr("llm_model", ""))
+	command := tmpl.BuildCommandWithMode("", workDir, modelID, effectiveMode)
+	if _, err := h.Tmux.CreateSession(sessionName, workDir, command, env); err != nil {
+		failureReason := fmt.Sprintf("create tmux session: %v", err)
+		if exec != nil && exec.Engine != nil {
+			exec.Engine.AppendProgress(map[string]any{
+				"event":   "tmux_paste_failure",
+				"subtype": "create_session_failed",
+				"node_id": node.ID,
+				"tool":    toolName,
+				"session": sessionName,
+				"error":   err.Error(),
+			})
+		}
+		return runtime.Outcome{
+			Status:        runtime.StatusFail,
+			FailureReason: failureReason,
+			Meta: map[string]any{
+				"failure_class":   "transient_infra",
+				"failure_subtype": "create_session_failed",
+			},
+			ContextUpdates: map[string]any{
+				"failure_class": "transient_infra",
+				"last_stage":    node.ID,
+			},
+		}, nil
+	}
+	// CreateSession succeeded — run the R2 readiness probe (ADR-0005).
+	// PRIMARY signal: PromptPrefix appears within StartupTimeout.
+	// SECONDARY signal (fallback): pane content stable for
+	// secondaryStableThreshold consecutive polls of secondaryPollInterval.
+	// ONLY when BOTH exhaust do we hard-fail with `ready_timeout`
+	// (ADR-0004 row: ready_timeout → transient_infra). On timeout the
+	// handler MUST DestroySession so an oscillating agent process does
+	// not leak into the test/host environment.
+	startupTimeout := tmpl.StartupTimeout
+	if startupTimeout <= 0 {
+		startupTimeout = defaultStartupTimeout
+	}
+	primaryErr := h.Tmux.WaitForReady(ctx, sessionName, tmpl.PromptPrefix, startupTimeout)
+	if primaryErr != nil {
+		// PRIMARY signal exhausted — try R2 secondary fallback.
+		secondaryErr := h.Tmux.WaitForPaneStable(ctx, sessionName, secondaryStableThreshold, secondaryPollInterval)
+		if secondaryErr != nil {
+			// Both signals exhausted → hard-fail with ready_timeout
+			// (ADR-0004 transient_infra row). Tear down the session
+			// before returning so the agent process does not leak.
+			failureReason := fmt.Sprintf("tmux_paste readiness timeout for tool %q: primary=%v; secondary=%v", toolName, primaryErr, secondaryErr)
+			if exec != nil && exec.Engine != nil {
+				exec.Engine.AppendProgress(map[string]any{
+					"event":           "tmux_paste_failure",
+					"subtype":         "ready_timeout",
+					"node_id":         node.ID,
+					"tool":            toolName,
+					"session":         sessionName,
+					"primary_error":   primaryErr.Error(),
+					"secondary_error": secondaryErr.Error(),
+				})
+			}
+			_ = h.Tmux.DestroySession(sessionName)
+			return runtime.Outcome{
+				Status:        runtime.StatusFail,
+				FailureReason: failureReason,
+				Meta: map[string]any{
+					"failure_class":   "transient_infra",
+					"failure_subtype": "ready_timeout",
+				},
+				ContextUpdates: map[string]any{
+					"failure_class": "transient_infra",
+					"last_stage":    node.ID,
+				},
+			}, nil
+		}
+		// AC-25 (ADR-0005 R2): PRIMARY signal exhausted but SECONDARY
+		// "pane stable" signal latched. Emit a NON-FATAL telemetry event
+		// so operators see readiness drift early. Informational only —
+		// dispatch proceeds normally, the event is NOT a row in ADR-0004.
+		if exec != nil && exec.Engine != nil {
+			exec.Engine.AppendProgress(map[string]any{
+				"event":         "tmux_paste_readiness_degraded",
+				"reason":        "prompt_prefix_not_seen",
+				"node_id":       node.ID,
+				"tool":          toolName,
+				"session":       sessionName,
+				"primary_error": primaryErr.Error(),
+			})
+		}
+	}
+	// Readiness probe succeeded (primary OR secondary). Before proceeding
+	// to the rest of the tmux_paste pipeline, watch briefly for a
+	// near-immediate pane crash. A common failure mode is a TUI that
+	// prints its prompt prefix (satisfying WaitForReady) then crashes
+	// within ~1s due to broken auth / bad flag / missing config. ADR-0004
+	// classifies this as deterministic / pane_exit_nonzero.
+	paneExitDeadline := time.Now().Add(paneExitGraceWindow)
+	paneDead := false
+	for time.Now().Before(paneExitDeadline) {
+		if h.Tmux.CheckHealth(sessionName) == tmux.PaneDead {
+			paneDead = true
+			break
+		}
+		time.Sleep(paneExitPollCadence)
+	}
+	if paneDead {
+		exitCode := h.Tmux.PaneExitStatus(sessionName)
+		// Before classifying the pane exit as a failure, check whether the
+		// status sentinel file was written. This handles the "pane already
+		// exited && sentinel present → success" arm (condition 1 ∩
+		// condition 4 of ADDENDUM-handler-race-loop.md). AC-8b proves the
+		// contract for sentinel-absent clean exits is preserved.
+		if exitCode == 0 {
+			preExitStatus := tryReadStageStatus(exec)
+			if preExitStatus.Present && !preExitStatus.ParseError && !preExitStatus.InvalidEnum && strings.EqualFold(preExitStatus.Status, "success") {
+				capturedOutput, _ := h.Tmux.CaptureOutput(sessionName, 0)
+				stageDir := ""
+				if exec != nil && exec.LogsRoot != "" {
+					stageDir = filepath.Join(exec.LogsRoot, node.ID)
+					_ = os.MkdirAll(stageDir, 0o755)
+					if strings.TrimSpace(capturedOutput) != "" {
+						_ = os.WriteFile(filepath.Join(stageDir, "response.md"), []byte(capturedOutput), 0o644)
+					}
+				}
+				_ = h.Tmux.DestroySession(sessionName)
+				if exec != nil && exec.Engine != nil {
+					exec.Engine.AppendProgress(map[string]any{
+						"event":      "tmux_paste_success",
+						"subtype":    "sentinel_success",
+						"node_id":    node.ID,
+						"tool":       toolName,
+						"session":    sessionName,
+						"exit_code":  exitCode,
+						"output_len": len(capturedOutput),
+					})
+				}
+				return runtime.Outcome{
+					Status: runtime.StatusSuccess,
+					Notes:  fmt.Sprintf("agent completed via tmux_paste (%s)", toolName),
+					ContextUpdates: map[string]any{
+						"last_stage":    node.ID,
+						"last_response": engine.Truncate(capturedOutput, 200),
+					},
+				}, nil
+			}
+		}
+		// Branch on exit code to distinguish two deterministic failures
+		// classified by ADR-0004 with distinct subtypes for operator
+		// triage:
+		//   - exitCode > 0  → pane_exit_nonzero  (AC-8:  crashed)
+		//   - exitCode == 0 → pane_exit_pre_status (AC-8b: clean exit
+		//                     without writing the status sentinel).
+		// Both fail the same row's pre-status-sentinel guard — a TUI
+		// that prints its prompt then exits without producing
+		// KILROY_STAGE_STATUS_PATH is NOT success, regardless of exit
+		// code.
+		subtype := "pane_exit_pre_status"
+		if exitCode > 0 {
+			subtype = "pane_exit_nonzero"
+		}
+		failureReason := fmt.Sprintf("pane process exited with code %d before status sentinel (tool %q)", exitCode, toolName)
+		if exec != nil && exec.Engine != nil {
+			exec.Engine.AppendProgress(map[string]any{
+				"event":     "tmux_paste_failure",
+				"subtype":   subtype,
+				"node_id":   node.ID,
+				"tool":      toolName,
+				"session":   sessionName,
+				"exit_code": exitCode,
+			})
+		}
+		_ = h.Tmux.DestroySession(sessionName)
+		return runtime.Outcome{
+			Status:        runtime.StatusFail,
+			FailureReason: failureReason,
+			Meta: map[string]any{
+				"failure_class":   "deterministic",
+				"failure_subtype": subtype,
+				"exit_code":       exitCode,
+			},
+			ContextUpdates: map[string]any{
+				"failure_class": "deterministic",
+				"last_stage":    node.ID,
+			},
+		}, nil
+	}
+	// No pane-exit race observed → the pane is still alive after the
+	// readiness probe. Before sending the real prompt, optionally run the
+	// ADR-0005 R6 REPL-readiness probe (gated on tmpl.EnableReadyProbe).
+	// The probe MUST run BEFORE SendInputBracketed so the real prompt is
+	// never delivered to a broken REPL — the negative-path contract is
+	// that no prompt content reaches the pane on probe failure.
+	if tmpl.EnableReadyProbe {
+		if probeErr := tmux.ProbeREPLReadiness(h.Tmux, sessionName, tmux.AnsiNormalize); probeErr != nil {
+			failureReason := fmt.Sprintf("REPL readiness probe failed for tool %q: %v", toolName, probeErr)
+			if exec != nil && exec.Engine != nil {
+				exec.Engine.AppendProgress(map[string]any{
+					"event":   "tmux_paste_failure",
+					"subtype": "unknown_repl_state",
+					"node_id": node.ID,
+					"tool":    toolName,
+					"session": sessionName,
+					"error":   probeErr.Error(),
+				})
+			}
+			_ = h.Tmux.DestroySession(sessionName)
+			return runtime.Outcome{
+				Status:        runtime.StatusFail,
+				FailureReason: failureReason,
+				Meta: map[string]any{
+					"failure_class":   "deterministic",
+					"failure_subtype": "unknown_repl_state",
+				},
+				ContextUpdates: map[string]any{
+					"failure_class": "deterministic",
+					"last_stage":    node.ID,
+				},
+			}, nil
+		}
+	}
+	// Send the prompt via bracketed paste (ADR-0005 R5) and wait for the
+	// agent to write the status sentinel.
+	prompt := strings.TrimSpace(node.Prompt())
+	if prompt == "" {
+		prompt = node.Label()
+	}
+	if wtPreamble := strings.TrimSpace(engine.BuildWorktreeContextPreamble(workDir)); wtPreamble != "" {
+		if strings.TrimSpace(prompt) == "" {
+			prompt = wtPreamble
+		} else {
+			prompt = wtPreamble + "\n\n" + strings.TrimSpace(prompt)
+		}
+	}
+	stageDir := ""
+	if exec != nil && exec.LogsRoot != "" {
+		stageDir = filepath.Join(exec.LogsRoot, node.ID)
+		_ = os.MkdirAll(stageDir, 0o755)
+		_ = os.WriteFile(filepath.Join(stageDir, "prompt.md"), []byte(prompt), 0o644)
+	}
+	if pasteErr := h.Tmux.SendInputBracketed(sessionName, prompt); pasteErr != nil {
+		if exec != nil && exec.Engine != nil {
+			exec.Engine.AppendProgress(map[string]any{
+				"event":   "tmux_paste_failure",
+				"subtype": "send_paste_failed",
+				"node_id": node.ID,
+				"tool":    toolName,
+				"session": sessionName,
+				"error":   pasteErr.Error(),
+			})
+		}
+		_ = h.Tmux.DestroySession(sessionName)
+		return runtime.Outcome{
+			Status:        runtime.StatusFail,
+			FailureReason: fmt.Sprintf("send bracketed paste to tmux session %q: %v", sessionName, pasteErr),
+			Meta: map[string]any{
+				"failure_class":   "transient_infra",
+				"failure_subtype": "send_paste_failed",
+			},
+			ContextUpdates: map[string]any{
+				"failure_class": "transient_infra",
+				"last_stage":    node.ID,
+			},
+		}, nil
+	}
+	// Signal EOF to the agent process so CLIs that read stdin with `cat`
+	// or similar can exit cleanly after consuming the paste. tmux's
+	// `send-keys C-d` sends 0x04 (EOT). Real TUIs ignore stray C-d after
+	// a paste because they consume input via PTY events, not raw stdin
+	// reads, so this is safe.
+	_ = h.Tmux.SendKeys(sessionName, "C-d")
+	// Race loop (waitForStatusFile) — see ADDENDUM-handler-race-loop.md.
+	// Each iteration considers 5 mutually exclusive resolutions:
+	//   1. sentinel present + parses        → success / fail per payload
+	//   2. bd show <bead> reports closed    → success (no sentinel needed)
+	//   3. idle without sentinel            → deterministic / sentinel_missing
+	//   4. pane process exit                → pane_exit_{nonzero,pre_status}
+	//   5. overall deadline exceeded        → transient_infra / overall_timeout
+	// Plus: parse errors retry once after parseErrorRetryBackoff
+	// (ADR-0002 atomic-write retry policy); after retry still failing →
+	// status_parse_error. Tuning constants live at package scope.
+	overallTimeout := h.Timeout
+	if overallTimeout <= 0 || overallTimeout > sentinelMaxWait {
+		overallTimeout = sentinelMaxWait
+	}
+	sentinelDeadline := time.Now().Add(overallTimeout)
+	// Bead-id is the secondary completion signal per ADDENDUM condition 2.
+	// Pulled from exec.Engine.Options.Labels["bead"] when present; absent
+	// → secondary signal gracefully skipped.
+	beadID := ""
+	if exec != nil && exec.Engine != nil {
+		if labels := exec.Engine.Options.Labels; labels != nil {
+			beadID = strings.TrimSpace(labels["bead"])
+		}
+	}
+	var (
+		finalStatus           stageStatusReadOutcome
+		finalStatusSet        bool
+		panePostPasteDead     bool
+		panePostPasteExitCode int
+		idlePollCount         int
+		idleDetected          bool
+		parseErrorRetryDone   bool
+		beadCloseDetected     bool
+		deadlineExceeded      bool
+	)
+	// Configure prompt-prefix probe used for idle detection (condition 3).
+	// Idle = consecutive polls where the pane shows PromptPrefix and no
+	// busy indicators, and no sentinel has appeared. The probe is cheap
+	// (one capture-pane per poll) so we run it inline.
+	busyIndicators := tmpl.BusyIndicators
+	promptPrefix := tmpl.PromptPrefix
+	for time.Now().Before(sentinelDeadline) {
+		// Condition 1: read the sentinel.
+		readout := tryReadStageStatus(exec)
+		if readout.Present {
+			if readout.ParseError {
+				// AC-10 retry once after parseErrorRetryBackoff before classifying.
+				if !parseErrorRetryDone {
+					parseErrorRetryDone = true
+					time.Sleep(parseErrorRetryBackoff)
+					retry := tryReadStageStatus(exec)
+					if retry.Present && !retry.ParseError {
+						finalStatus = retry
+						finalStatusSet = true
+						break
+					}
+					// Still bad after retry — record and break with parse error.
+					finalStatus = retry
+					if !finalStatus.Present {
+						finalStatus = readout
+					}
+					finalStatusSet = true
+					break
+				}
+				// Already retried once; record and break.
+				finalStatus = readout
+				finalStatusSet = true
+				break
+			}
+			if readout.InvalidEnum {
+				// AC-10d invalid enum → treat as parse error, retry once.
+				if !parseErrorRetryDone {
+					parseErrorRetryDone = true
+					time.Sleep(parseErrorRetryBackoff)
+					retry := tryReadStageStatus(exec)
+					if retry.Present && !retry.ParseError && !retry.InvalidEnum {
+						finalStatus = retry
+						finalStatusSet = true
+						break
+					}
+				}
+				finalStatus = readout
+				finalStatusSet = true
+				break
+			}
+			finalStatus = readout
+			finalStatusSet = true
+			break
+		}
+		// Condition 2: bd-close secondary signal (graceful skip if no beadID).
+		if beadID != "" {
+			if status, ok := tryReadBeadStatus(beadID); ok && strings.EqualFold(status, "closed") {
+				beadCloseDetected = true
+				break
+			}
+		}
+		// Condition 4: pane process exit.
+		if h.Tmux.CheckHealth(sessionName) == tmux.PaneDead {
+			panePostPasteDead = true
+			panePostPasteExitCode = h.Tmux.PaneExitStatus(sessionName)
+			// Sentinel may have been written just before exit; final read.
+			retry := tryReadStageStatus(exec)
+			if retry.Present && !retry.ParseError && !retry.InvalidEnum {
+				finalStatus = retry
+				finalStatusSet = true
+			}
+			break
+		}
+		// Condition 3: idle detection (only if no sentinel yet). Pane
+		// shows PromptPrefix and no busy indicator for N consecutive
+		// polls → declare idle and break with sentinel_missing.
+		lines, _ := h.Tmux.CaptureLines(sessionName, 30)
+		if hasBusyIndicatorLines(lines, busyIndicators) {
+			idlePollCount = 0
+		} else if promptPrefix != "" && hasPromptPrefixLines(lines, promptPrefix) {
+			idlePollCount++
+			if idlePollCount >= idleConsecutivePollLimit {
+				idleDetected = true
+				break
+			}
+		} else {
+			idlePollCount = 0
+		}
+		time.Sleep(sentinelPollInterval)
+	}
+	if !finalStatusSet && !panePostPasteDead && !idleDetected && !beadCloseDetected {
+		deadlineExceeded = true
+	}
+	capturedOutput, _ := h.Tmux.CaptureOutput(sessionName, 0)
+	if stageDir != "" && strings.TrimSpace(capturedOutput) != "" {
+		_ = os.WriteFile(filepath.Join(stageDir, "response.md"), []byte(capturedOutput), 0o644)
+	}
+	_ = h.Tmux.DestroySession(sessionName)
+	// === Resolution dispatch ===
+	// Success arms first.
+	if beadCloseDetected {
+		if exec != nil && exec.Engine != nil {
+			exec.Engine.AppendProgress(map[string]any{
+				"event":   "tmux_paste_completion_via_bead_close",
+				"subtype": "bead_close",
+				"node_id": node.ID,
+				"tool":    toolName,
+				"session": sessionName,
+				"bead_id": beadID,
+			})
+		}
+		return runtime.Outcome{
+			Status: runtime.StatusSuccess,
+			Notes:  fmt.Sprintf("agent completed via tmux_paste (bd-close fallback) (%s)", toolName),
+			ContextUpdates: map[string]any{
+				"last_stage":    node.ID,
+				"last_response": engine.Truncate(capturedOutput, 200),
+			},
+		}, nil
+	}
+	if finalStatusSet && !finalStatus.ParseError && !finalStatus.InvalidEnum && strings.EqualFold(finalStatus.Status, "success") {
+		if exec != nil && exec.Engine != nil {
+			exec.Engine.AppendProgress(map[string]any{
+				"event":      "tmux_paste_success",
+				"subtype":    "sentinel_success",
+				"node_id":    node.ID,
+				"tool":       toolName,
+				"session":    sessionName,
+				"output_len": len(capturedOutput),
+			})
+		}
+		return runtime.Outcome{
+			Status: runtime.StatusSuccess,
+			Notes:  fmt.Sprintf("agent completed via tmux_paste (%s)", toolName),
+			ContextUpdates: map[string]any{
+				"last_stage":    node.ID,
+				"last_response": engine.Truncate(capturedOutput, 200),
+			},
+		}, nil
+	}
+	// Failure arms — classify per ADR-0004.
+	var (
+		subtype       string
+		failureClass  string
+		failureReason string
+		emitMechanism bool // true → emit tmux_paste_failure event
+		metaExtras    = map[string]any{}
+	)
+	switch {
+	case finalStatusSet && finalStatus.InvalidEnum:
+		// AC-10d invalid enum.
+		subtype = "status_parse_error"
+		failureClass = "deterministic"
+		failureReason = fmt.Sprintf("agent sentinel contained invalid status value %q for tool %q", finalStatus.Status, toolName)
+		emitMechanism = true
+	case finalStatusSet && finalStatus.ParseError:
+		// AC-10 / AC-10c persistent parse error.
+		subtype = "status_parse_error"
+		failureClass = "deterministic"
+		failureReason = fmt.Sprintf("agent sentinel did not parse as JSON or was missing required status field for tool %q", toolName)
+		emitMechanism = true
+	case finalStatusSet && (strings.EqualFold(finalStatus.Status, "fail") || strings.EqualFold(finalStatus.Status, "failure")):
+		// AC-10e / AC-10f agent-reported fail. NOT a mechanism failure;
+		// no tmux_paste_failure event. Honor agent payload.
+		subtype = strings.TrimSpace(finalStatus.FailureSubtype)
+		failureClass = strings.TrimSpace(finalStatus.FailureClass)
+		if failureClass == "" {
+			failureClass = "deterministic"
+		}
+		if reason := strings.TrimSpace(finalStatus.FailureReason); reason != "" {
+			failureReason = reason
+		} else {
+			failureReason = fmt.Sprintf("agent reported %s without a failure_reason (tool %q)", strings.ToLower(finalStatus.Status), toolName)
+		}
+		emitMechanism = false
+	case panePostPasteDead:
+		if panePostPasteExitCode > 0 {
+			subtype = "pane_exit_nonzero"
+		} else {
+			subtype = "pane_exit_pre_status"
+		}
+		failureClass = "deterministic"
+		failureReason = fmt.Sprintf("pane process exited with code %d before producing a success sentinel (tool %q)", panePostPasteExitCode, toolName)
+		emitMechanism = true
+		metaExtras["exit_code"] = panePostPasteExitCode
+	case idleDetected:
+		// AC-9 sentinel_missing.
+		subtype = "sentinel_missing"
+		failureClass = "deterministic"
+		failureReason = fmt.Sprintf("agent went idle without producing the status sentinel (tool %q)", toolName)
+		emitMechanism = true
+	case deadlineExceeded:
+		// AC-11 overall_timeout — pane still alive at deadline.
+		subtype = "overall_timeout"
+		failureClass = "transient_infra"
+		failureReason = fmt.Sprintf("overall handler deadline (%s) exceeded before completion signal (tool %q)", overallTimeout, toolName)
+		emitMechanism = true
+	default:
+		// Defensive fallback — should not be reachable.
+		subtype = "sentinel_missing"
+		failureClass = "deterministic"
+		failureReason = fmt.Sprintf("waitForStatusFile race exited without classification for tool %q", toolName)
+		emitMechanism = true
+	}
+	if emitMechanism && exec != nil && exec.Engine != nil {
+		event := map[string]any{
+			"event":   "tmux_paste_failure",
+			"subtype": subtype,
+			"node_id": node.ID,
+			"tool":    toolName,
+			"session": sessionName,
+		}
+		if v, ok := metaExtras["exit_code"]; ok {
+			event["exit_code"] = v
+		}
+		exec.Engine.AppendProgress(event)
+	}
+	meta := map[string]any{
+		"failure_class":   failureClass,
+		"failure_subtype": subtype,
+	}
+	for k, v := range metaExtras {
+		meta[k] = v
+	}
+	return runtime.Outcome{
+		Status:        runtime.StatusFail,
+		FailureReason: failureReason,
+		Meta:          meta,
+		ContextUpdates: map[string]any{
+			"failure_class": failureClass,
+			"last_stage":    node.ID,
 		},
 	}, nil
 }
