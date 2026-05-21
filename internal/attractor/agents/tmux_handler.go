@@ -77,6 +77,63 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 		}, nil
 	}
 
+	// Resolve the effective PromptMode by the ADR-0005 R4 ladder (env >
+	// node attr > template default > "arg" safety fallback) and dispatch on
+	// the result. The defensive `default:` arm is required by architecture-
+	// design.md §13 ("Handler dispatch totality") and ADR-0004's failure-
+	// class table row `unknown_prompt_mode → deterministic`.
+	envValue := strings.TrimSpace(os.Getenv(resolvePerProviderEnvVarName(tmpl.Name)))
+	nodeMode := strings.TrimSpace(node.Attr("prompt_mode", ""))
+	effectiveMode := resolveEffectivePromptMode(envValue, nodeMode, tmpl.PromptMode)
+	switch effectiveMode {
+	case "arg":
+		// Legacy code path below — fall through unchanged.
+	case "tmux_paste":
+		// Stub: replaced incrementally by steps 02-20+. Until the tmux_paste
+		// branch is fully wired, return a hard fail so we never silently
+		// succeed via the arg-mode path. The `tmux_paste_not_implemented`
+		// subtype is an internal marker not in the ADR-0004 table; it
+		// disappears when 02-20 lands.
+		return runtime.Outcome{
+			Status:        runtime.StatusFail,
+			FailureReason: fmt.Sprintf("tmux_paste branch not yet implemented for tool %q (step 02-19 stub)", toolName),
+			Meta: map[string]any{
+				"failure_class":   "deterministic",
+				"failure_subtype": "tmux_paste_not_implemented",
+			},
+			ContextUpdates: map[string]any{
+				"failure_class": "deterministic",
+				"last_stage":    node.ID,
+			},
+		}, nil
+	default:
+		// Unknown PromptMode — defensive hard fail (ADR-0004
+		// `unknown_prompt_mode`, deterministic). No tmux session has been
+		// created yet, so cleanup is vacuous.
+		failureReason := fmt.Sprintf("unknown PromptMode %q for tool %q (expected \"arg\" or \"tmux_paste\")", effectiveMode, toolName)
+		if exec != nil && exec.Engine != nil {
+			exec.Engine.AppendProgress(map[string]any{
+				"event":   "tmux_paste_failure",
+				"subtype": "unknown_prompt_mode",
+				"node_id": node.ID,
+				"tool":    toolName,
+				"mode":    effectiveMode,
+			})
+		}
+		return runtime.Outcome{
+			Status:        runtime.StatusFail,
+			FailureReason: failureReason,
+			Meta: map[string]any{
+				"failure_class":   "deterministic",
+				"failure_subtype": "unknown_prompt_mode",
+			},
+			ContextUpdates: map[string]any{
+				"failure_class": "deterministic",
+				"last_stage":    node.ID,
+			},
+		}, nil
+	}
+
 	// Build prompt from node attributes.
 	prompt := strings.TrimSpace(node.Prompt())
 	if prompt == "" {

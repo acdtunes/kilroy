@@ -2,7 +2,9 @@
 package agents
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"os"
@@ -767,6 +769,135 @@ func TestClaudeEnvVarArgMode_AC4_EscapeHatch(t *testing.T) {
 	}
 }
 
+// writeFakeCodexEchoAndExit installs a copy of testdata/fake-claude.sh under
+// the name "codex" in dir so the handler resolves the codex template's
+// Binary="codex" via PATH to our script. The fake binary handles mode
+// "echo_and_exit" (set via ACD_SLING_FAKE_CODEX_MODE) by writing
+// "[codex] <argv>" to /dev/tty (bypassing the StructuredOutput stdout
+// redirect) and exiting 0. Returns the installed script path.
+func writeFakeCodexEchoAndExit(t *testing.T, dir string) string {
+	t.Helper()
+	src := filepath.Join("tmux", "testdata", "fake-claude.sh")
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read fake-claude.sh fixture: %v", err)
+	}
+	script := filepath.Join(dir, "codex")
+	if err := os.WriteFile(script, data, 0o755); err != nil {
+		t.Fatalf("write fake codex: %v", err)
+	}
+	return script
+}
+
+// TestCodexArgMode_AC2_BackwardCompat is the AC-2 paired-integration test that
+// pins the A-SIG-8 backward-compatibility contract: introducing Template.PromptMode
+// for the claude tmux_paste branch (step 02-01) MUST NOT alter how legacy
+// providers — codex with PromptMode="" — dispatch through TmuxAgentHandler.Execute.
+//
+// Scenario (AC-2): given a real tmux server, a fake codex binary on PATH that
+// echoes its argv to the pane and exits 0, a kilroy node with agent_tool="codex",
+// and the codex template's default PromptMode="" (empty / zero value), invoking
+// TmuxAgentHandler.Execute MUST cause the prompt to be passed as a CLI argument
+// (proving the legacy arg-mode path), the pane MUST NOT carry a bracketed-paste
+// delimiter \x1b[200~ (proving no tmux paste-buffer dispatch), and Outcome.Status
+// MUST be StatusSuccess.
+//
+// Unlike the claude paired-integration tests (AC-14a, AC-18b, AC-19c, AC-4) which
+// are skipped until step 02-19 wires the PromptMode dispatch path, this test runs
+// today because the legacy arg-mode dispatch is already in place: the handler
+// calls tmpl.BuildCommand which delegates to codex.go's BuildArgs (appending the
+// prompt as the trailing positional). The point of AC-2 is to prove that codex's
+// behaviour did not change when PromptMode was introduced.
+func TestCodexArgMode_AC2_BackwardCompat(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+
+	// Set up a fake codex on PATH so the registry-default Codex() template
+	// (Binary: "codex", PromptMode: "") resolves to our script.
+	scriptDir := t.TempDir()
+	_ = writeFakeCodexEchoAndExit(t, scriptDir)
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", scriptDir+string(os.PathListSeparator)+origPath)
+	// Select the echo_and_exit mode in the fake binary.
+	t.Setenv("ACD_SLING_FAKE_CODEX_MODE", "echo_and_exit")
+
+	// Use the registry's default Codex template (PromptMode="" — legacy arg-mode).
+	reg := templates.DefaultRegistry()
+
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	// Node carries no prompt_mode attribute and uses agent_tool="codex" so the
+	// effective mode is decided by the template default (PromptMode="" = legacy
+	// arg-mode). The prompt is a distinctive phrase we can grep for in the pane.
+	const promptText = "ac2-codex-arg-mode-prompt"
+	node := model.NewNode("ac2_int_node")
+	node.Attrs["agent_tool"] = "codex"
+	node.Attrs["prompt"] = promptText
+
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			Options: engine.RunOptions{RunID: "ac2-int"},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if outcome.Status != runtime.StatusSuccess {
+		t.Fatalf("status = %q, want success (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+
+	// Read the pane capture persisted to response.md. Because the fake codex
+	// writes its argv echo to /dev/tty (bypassing the StructuredOutput stdout
+	// redirect) and codex JSONL extraction returns "" for the empty
+	// agent_output.jsonl, the handler keeps the pane capture as `output` and
+	// writes it to response.md.
+	respPath := filepath.Join(logsRoot, "ac2_int_node", "response.md")
+	respBytes, err := os.ReadFile(respPath)
+	if err != nil {
+		t.Fatalf("read response.md: %v", err)
+	}
+	resp := string(respBytes)
+
+	// AC-2 evidence 1: pane contains the prompt as a CLI argument. The fake
+	// codex echoes "[codex] <argv>" so seeing promptText in resp proves it
+	// reached the binary via argv (not via tmux paste-buffer).
+	if !strings.Contains(resp, promptText) {
+		t.Errorf("response = %q, want to contain prompt %q (proves arg-mode delivery)", resp, promptText)
+	}
+	// The [codex] marker confirms our fake ran (catches accidental fallback to
+	// a real codex binary on PATH).
+	if !strings.Contains(resp, "[codex]") {
+		t.Errorf("response = %q, want to contain [codex] argv marker", resp)
+	}
+
+	// AC-2 evidence 2: no bracketed-paste-start delimiter — its presence would
+	// prove SendInputBracketed was called, contradicting the arg-mode contract.
+	const bracketedPasteStart = "\x1b[200~"
+	if strings.Contains(resp, bracketedPasteStart) {
+		t.Errorf("response = %q, MUST NOT contain bracketed-paste delimiter %q (codex PromptMode=\"\" must not trigger tmux_paste)", resp, bracketedPasteStart)
+	}
+}
+
 func TestTmuxAgentHandler_FakeAgent_SuccessfulExecution(t *testing.T) {
 	scriptDir := t.TempDir()
 	script := writeFakeAgent(t, scriptDir, "FAKE_AGENT_OUTPUT_OK", 0)
@@ -941,5 +1072,169 @@ func TestTmuxAgentHandler_FakeAgent_WorksInWorkDir(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "hello from agent") {
 		t.Fatalf("file content = %q, want 'hello from agent'", string(data))
+	}
+}
+
+// readProgressEvents parses progress.ndjson under logsRoot and returns all events
+// as decoded maps. Each line is a JSON object emitted by Engine.AppendProgress.
+// Returns an empty slice and nil error if the file does not exist.
+func readProgressEvents(t *testing.T, logsRoot string) []map[string]any {
+	t.Helper()
+	path := filepath.Join(logsRoot, "progress.ndjson")
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatalf("open %s: %v", path, err)
+	}
+	defer f.Close()
+	var events []map[string]any
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var ev map[string]any
+		if err := json.Unmarshal(line, &ev); err != nil {
+			t.Fatalf("parse progress line %q: %v", string(line), err)
+		}
+		events = append(events, ev)
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan %s: %v", path, err)
+	}
+	return events
+}
+
+// TestUnknownPromptMode_AC11b_DefensiveFailure exercises the defensive `default:`
+// branch in TmuxAgentHandler.Execute's PromptMode dispatch (architecture-design.md
+// §13 — Handler dispatch totality; ADR-0004 failure-class row
+// `unknown_prompt_mode → deterministic`).
+//
+// Scenario: given KILROY_CLAUDE_PROMPT_MODE unset, a kilroy node with
+// agent_tool="claude" and attribute prompt_mode="experimental_websocket"
+// (an unknown value not in {"arg", "tmux_paste"}), and the claude template's
+// default PromptMode="tmux_paste", invoking the handler MUST fail BEFORE
+// CreateSession is called — no tmux session is spawned — and the Outcome
+// MUST carry the deterministic-failure contract:
+//
+//  1. Outcome.Status == StatusFail
+//  2. Meta["failure_class"] == "deterministic"
+//  3. Meta["failure_subtype"] == "unknown_prompt_mode"
+//  4. FailureReason mentions the offending value "experimental_websocket"
+//  5. progress.ndjson contains {"event":"tmux_paste_failure","subtype":"unknown_prompt_mode", ...}
+//     (ADR-0005 R8 telemetry)
+//  6. No tmux session with the expected name exists (vacuous cleanup —
+//     defensive fail happens before CreateSession, so there is nothing to
+//     clean up; the assertion is that nothing was leaked either way)
+//
+// This is the first row of the failure-class table to land in the dispatch
+// because it's the simplest failure mode (no CreateSession, WaitForReady, or
+// status-file race needed).
+func TestUnknownPromptMode_AC11b_DefensiveFailure(t *testing.T) {
+	if os.Getenv("KILROY_INTEGRATION_TEST") != "1" {
+		t.Skip("integration test; set KILROY_INTEGRATION_TEST=1 to enable")
+	}
+
+	// Rung 1 of the PromptMode ladder must not win: ensure the per-provider env
+	// var is unset so the node attribute is the deciding signal.
+	_ = os.Unsetenv("KILROY_CLAUDE_PROMPT_MODE")
+	// Also unset the older anthropic-scoped name used by earlier doc revisions,
+	// to be safe across local-dev environments that may have it lying around.
+	_ = os.Unsetenv("KILROY_ANTHROPIC_PROMPT_MODE")
+
+	// Use the registry's default Claude template (PromptMode="tmux_paste") so
+	// rung 3 of the ladder is "tmux_paste"; the rung-2 node attribute
+	// "experimental_websocket" is what we want the dispatch to see as the
+	// effective mode and reject defensively.
+	reg := templates.DefaultRegistry()
+
+	mgr := tmux.NewManager(testSocket)
+	defer exec.Command("tmux", "-u", "-L", testSocket, "kill-server").Run()
+
+	handler := &TmuxAgentHandler{
+		Tmux:      mgr,
+		Templates: reg,
+		Timeout:   30 * time.Second,
+	}
+
+	// Engine.LogsRoot is what AppendProgress writes progress.ndjson under;
+	// share it with the Execution so both the engine telemetry and the stage
+	// dir land in the same tree.
+	logsRoot := t.TempDir()
+	workDir := t.TempDir()
+
+	node := model.NewNode("ac11b_int_node")
+	node.Attrs["agent_tool"] = "claude"
+	node.Attrs["prompt_mode"] = "experimental_websocket"
+	node.Attrs["prompt"] = "do something experimental"
+	node.Attrs["llm_model"] = "claude-opus-4-7"
+
+	const runID = "ac11b-int"
+	execCtx := &engine.Execution{
+		Graph:       model.NewGraph("test"),
+		Context:     runtime.NewContext(),
+		LogsRoot:    logsRoot,
+		WorktreeDir: workDir,
+		Engine: &engine.Engine{
+			LogsRoot: logsRoot,
+			Options:  engine.RunOptions{RunID: runID},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	outcome, err := handler.Execute(ctx, execCtx, node)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	// Assertion 1: Status is fail.
+	if outcome.Status != runtime.StatusFail {
+		t.Fatalf("status = %q, want StatusFail (reason: %s)", outcome.Status, outcome.FailureReason)
+	}
+
+	// Assertion 2 & 3: Meta carries the failure-class contract.
+	if outcome.Meta == nil {
+		t.Fatalf("Meta == nil, want failure_class/failure_subtype")
+	}
+	if got, want := outcome.Meta["failure_class"], "deterministic"; got != want {
+		t.Errorf("Meta[failure_class] = %v, want %q", got, want)
+	}
+	if got, want := outcome.Meta["failure_subtype"], "unknown_prompt_mode"; got != want {
+		t.Errorf("Meta[failure_subtype] = %v, want %q", got, want)
+	}
+
+	// Assertion 4: FailureReason mentions the offending value.
+	if !strings.Contains(outcome.FailureReason, "experimental_websocket") {
+		t.Errorf("FailureReason = %q, want to contain offending value %q", outcome.FailureReason, "experimental_websocket")
+	}
+
+	// Assertion 5: progress.ndjson contains the R8 telemetry event.
+	events := readProgressEvents(t, logsRoot)
+	var foundTelemetry bool
+	for _, ev := range events {
+		if ev["event"] == "tmux_paste_failure" && ev["subtype"] == "unknown_prompt_mode" {
+			foundTelemetry = true
+			break
+		}
+	}
+	if !foundTelemetry {
+		t.Errorf("progress.ndjson did not contain {event:tmux_paste_failure, subtype:unknown_prompt_mode}; got %d events: %+v", len(events), events)
+	}
+
+	// Assertion 6: No tmux session exists (vacuous cleanup — the failure was
+	// detected before CreateSession). We verify by listing sessions on the
+	// test socket and asserting the expected session name is absent.
+	expectedSession := buildSessionName(runID, node.ID)
+	out, _ := exec.Command("tmux", "-u", "-L", testSocket, "list-sessions", "-F", "#{session_name}").CombinedOutput()
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.TrimSpace(line) == expectedSession {
+			t.Errorf("tmux session %q exists after defensive failure; expected no session to be created", expectedSession)
+		}
 	}
 }
