@@ -7,6 +7,13 @@ import (
 	"time"
 )
 
+// idleCaptureDepth is the number of pane-history lines (above the visible
+// area) WaitForIdle includes in each poll's CaptureLines call when scanning
+// for the PromptPrefix and busy indicators. The floor of 30 (B-SIG-6, AC-23a)
+// absorbs typical verbose agent output that would otherwise push the prompt
+// outside a shallower capture window and produce a false-negative timeout.
+const idleCaptureDepth = 30
+
 // WaitConfig controls how completion is detected.
 type WaitConfig struct {
 	PromptPrefix    string        // prompt prefix to detect (e.g. "❯")
@@ -133,7 +140,7 @@ func (m *Manager) WaitForIdle(ctx context.Context, session string, cfg WaitConfi
 			return nil // agent exited, treat as completed
 		}
 
-		lines, _ := m.CaptureLines(session, 10)
+		lines, _ := m.CaptureLines(session, idleCaptureDepth)
 		if hasBusyIndicator(lines, cfg.BusyIndicators) {
 			consecutiveIdle = 0
 			time.Sleep(cfg.PollInterval)
