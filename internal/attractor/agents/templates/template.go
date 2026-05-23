@@ -3,6 +3,7 @@
 package templates
 
 import (
+	"regexp"
 	"time"
 )
 
@@ -19,7 +20,8 @@ type Template struct {
 	PrepareSession  func(stageDir string, env map[string]string) error // optional pre-session setup (e.g. write config files)
 	StructuredOutput bool  // when true, command output is JSONL; handler redirects to agent_output.jsonl
 	PromptPrefix    string          // prompt prefix for readiness detection
-	BusyIndicators  []string        // strings indicating the agent is busy
+	BusyIndicators  []string        // strings indicating the agent is busy (substring match)
+	BusyPattern     *regexp.Regexp  // verb-agnostic activity detector — regex matched against pane content; non-nil match → busy
 	ProcessNames    []string        // expected process names for liveness
 	ExitsOnComplete bool            // true if tool exits after finishing (e.g. --print mode)
 	StartupDialogs  []StartupDialog // dialogs to dismiss at startup

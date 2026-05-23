@@ -3,10 +3,20 @@ package templates
 
 import (
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/danshapiro/kilroy/internal/attractor/agents/agentlog"
+)
+
+// claudeBusyPattern matches Claude Code's thinking-state row format —
+// "(<m>m <s>s · ↓ <n>k? tokens · …)" — present in every active TUI state
+// regardless of which verb label Anthropic ships ("Crafting", "Kneading",
+// "Cogitating", ...). Verb enumeration is moving-target maintenance; this
+// regex isn't.
+var claudeBusyPattern = regexp.MustCompile(
+	`\(\s*\d+\s*m\s+\d+\s*s\s*·\s*[↑↓]?\s*[\d.,]+\s*[kKmM]?\s*tokens`,
 )
 
 // Claude returns an invocation template for Claude Code.
@@ -42,15 +52,11 @@ func Claude() Template {
 		// "esc to interrupt" interrupt hint becomes visible. Listing them
 		// keeps the race-loop idle detector from misclassifying that
 		// window as idleness.
-		BusyIndicators: []string{
-			"esc to interrupt",
-			"Booping",
-			"Crafting",
-			"Thinking",
-			"Cogitating",
-			"Pondering",
-			"Working",
-		},
+		// Verb enumeration dropped — Claude Code's thinking-state labels rotate
+		// across a large (100+) set of verbs that Anthropic adds to. BusyPattern
+		// matches the universal timer/tokens parenthetical instead.
+		BusyIndicators: nil,
+		BusyPattern:    claudeBusyPattern,
 		ProcessNames:     []string{"claude", "node"},
 		ExitsOnComplete:  true,
 		StartupDialogs:   nil,
@@ -77,7 +83,7 @@ func Claude() Template {
 		// grace window short-circuits on pane death, so this is a cap not
 		// a floor. A hung agent still pays at most this 60s before the
 		// handler force-destroys and emits tmux_paste_grace_expired.
-		PostSentinelGrace: 60 * time.Second,
+		PostSentinelGrace: 180 * time.Second,
 	}
 }
 

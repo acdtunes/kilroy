@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -702,7 +703,7 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 			beadID = strings.TrimSpace(labels["bead"])
 		}
 	}
-	wait := h.waitForStatusFile(ctx, exec, sessionName, beadID, tmpl.BusyIndicators, tmpl.PromptPrefix, time.Now().Add(overallTimeout))
+	wait := h.waitForStatusFile(ctx, exec, sessionName, beadID, tmpl.BusyIndicators, tmpl.BusyPattern, tmpl.PromptPrefix, time.Now().Add(overallTimeout))
 	// On success arms, grant the agent a brief grace window to finish
 	// post-sentinel housekeeping (bd close, final commit, clean exit)
 	// before the handler force-destroys the session. The documented agent
@@ -958,7 +959,7 @@ type waitForStatusFileResult struct {
 // Extracted out of runTmuxPasteArm so the race-loop bookkeeping (8 state
 // variables, nested retry branches) lives behind a result-struct boundary
 // instead of leaking into the post-loop classification dispatch.
-func (h *TmuxAgentHandler) waitForStatusFile(ctx context.Context, exec *engine.Execution, sessionName, beadID string, busyIndicators []string, promptPrefix string, deadline time.Time) waitForStatusFileResult {
+func (h *TmuxAgentHandler) waitForStatusFile(ctx context.Context, exec *engine.Execution, sessionName, beadID string, busyIndicators []string, busyPattern *regexp.Regexp, promptPrefix string, deadline time.Time) waitForStatusFileResult {
 	var (
 		out                 waitForStatusFileResult
 		idlePollCount       int
@@ -1062,7 +1063,7 @@ func (h *TmuxAgentHandler) waitForStatusFile(ctx context.Context, exec *engine.E
 		lines, _ := h.Tmux.CaptureLines(sessionName, 30)
 		signature := paneContentSignature(lines)
 		switch {
-		case hasBusyIndicatorLines(lines, busyIndicators):
+		case hasBusyIndicatorLines(lines, busyIndicators) || (busyPattern != nil && busyPattern.MatchString(strings.Join(lines, "\n"))):
 			idlePollCount = 0
 		case signature != lastSignature:
 			// Pane is actively changing — content rendering, scrolling,
