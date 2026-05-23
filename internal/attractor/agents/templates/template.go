@@ -18,7 +18,12 @@ type Template struct {
 	// agentName is the DOT-node `agent` attribute when set -- templates that map it
 	// to a tool flag (e.g. claude's `--agent <name>`) load that agent's identity +
 	// body so the prompt can stay thin. Empty string when not specified.
-	BuildArgs       func(prompt, workDir, model, promptMode, agentName string) []string
+	// sessionMode + sessionID drive session continuation on nodes opted in via
+	// `persist_session="true"`. sessionMode is "" (no session control), "create"
+	// (--session-id), or "resume" (--resume). sessionID is a deterministic UUID
+	// derived from (run_id, node_id). Templates that don't support session
+	// continuation (codex, gemini, opencode) ignore these.
+	BuildArgs       func(prompt, workDir, model, promptMode, agentName, sessionMode, sessionID string) []string
 	BuildEnv        func() map[string]string
 	PrepareSession  func(stageDir string, env map[string]string) error // optional pre-session setup (e.g. write config files)
 	StructuredOutput bool  // when true, command output is JSONL; handler redirects to agent_output.jsonl
@@ -57,7 +62,7 @@ type StartupDialog struct {
 // resolves to a different mode than the template default) should use
 // BuildCommandWithMode.
 func (t *Template) BuildCommand(prompt, workDir, model string) string {
-	return t.BuildCommandWithMode(prompt, workDir, model, t.PromptMode, "")
+	return t.BuildCommandWithMode(prompt, workDir, model, t.PromptMode, "", "", "")
 }
 
 // BuildCommandWithMode constructs the full command string for the template
@@ -70,8 +75,10 @@ func (t *Template) BuildCommand(prompt, workDir, model string) string {
 //
 // agentName is the DOT-node `agent` attribute when set; templates that
 // support a named-agent flag (claude: `--agent <name>`) inject it.
-func (t *Template) BuildCommandWithMode(prompt, workDir, model, promptMode, agentName string) string {
-	args := t.BuildArgs(prompt, workDir, model, promptMode, agentName)
+// sessionMode + sessionID drive session continuation (`--session-id` /
+// `--resume`); see BuildArgs godoc.
+func (t *Template) BuildCommandWithMode(prompt, workDir, model, promptMode, agentName, sessionMode, sessionID string) string {
+	args := t.BuildArgs(prompt, workDir, model, promptMode, agentName, sessionMode, sessionID)
 	// Simple shell-safe joining for the tmux respawn-pane command.
 	parts := make([]string, 0, len(args)+1)
 	parts = append(parts, t.Binary)

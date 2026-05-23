@@ -4,6 +4,8 @@ package agents
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -20,6 +22,37 @@ import (
 	"github.com/danshapiro/kilroy/internal/attractor/model"
 	"github.com/danshapiro/kilroy/internal/attractor/runtime"
 )
+
+// stableSessionUUID derives a deterministic UUID-shaped session ID from
+// (run_id, node_id). Same inputs always yield the same UUID across kilroy
+// invocations -- the foundation of `persist_session="true"` resume semantics.
+// Format: 8-4-4-4-12 hex (claude CLI's --session-id requires valid UUID shape).
+func stableSessionUUID(runID, nodeID string) string {
+	h := md5.Sum([]byte(runID + ":" + nodeID))
+	s := hex.EncodeToString(h[:])
+	return s[0:8] + "-" + s[8:12] + "-" + s[12:16] + "-" + s[16:20] + "-" + s[20:]
+}
+
+// isResumeLaunch returns true if a prior agent attempt for this node has
+// already run inside this kilroy run -- detected by the presence of
+// prompt.md at the stage dir root or any visit_N/ subdir. Used to switch
+// between --session-id (create) and --resume (continue) for nodes opted
+// into `persist_session="true"`.
+func isResumeLaunch(stageDir string) bool {
+	if _, err := os.Stat(filepath.Join(stageDir, "prompt.md")); err == nil {
+		return true
+	}
+	entries, err := os.ReadDir(stageDir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "visit_") {
+			return true
+		}
+	}
+	return false
+}
 
 // DefaultKilroySocket is the tmux socket name used when neither
 // --tmux-socket nor KILROY_TMUX_SOCKET is set.
@@ -258,7 +291,20 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 	// `agent` DOT-node attribute, when set, becomes `claude --agent <name>` --
 	// loads the agent's identity + body so prompts can be thin.
 	agentName := strings.TrimSpace(node.Attr("agent", ""))
-	command := tmpl.BuildCommandWithMode(prompt, exec.WorktreeDir, modelID, effectiveMode, agentName)
+	// `persist_session="true"` opts the node into claude session continuation.
+	// First launch (no prior prompt.md/visit_N) -> --session-id <UUID> (create).
+	// Subsequent launches -> --resume <UUID> (continue prior conversation).
+	// Lets fix-loop iterations skip skill re-loading + context re-reading.
+	sessionMode, sessionID := "", ""
+	if strings.EqualFold(strings.TrimSpace(node.Attr("persist_session", "")), "true") {
+		sessionID = stableSessionUUID(runID, node.ID)
+		if isResumeLaunch(stageDir) {
+			sessionMode = "resume"
+		} else {
+			sessionMode = "create"
+		}
+	}
+	command := tmpl.BuildCommandWithMode(prompt, exec.WorktreeDir, modelID, effectiveMode, agentName, sessionMode, sessionID)
 	// When the template produces structured JSONL output, redirect it to a
 	// known file so the log parser can find it without hunting through
 	// tool-specific directories.
@@ -474,7 +520,22 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 	// fix as the legacy path (see ADDENDUM-arg-effective-mode-routing.md).
 	modelID := strings.TrimSpace(node.Attr("llm_model", ""))
 	agentName := strings.TrimSpace(node.Attr("agent", ""))
-	command := tmpl.BuildCommandWithMode("", workDir, modelID, effectiveMode, agentName)
+	// Session continuation (see Execute legacy-path comment for the rationale).
+	sessionMode, sessionID := "", ""
+	if strings.EqualFold(strings.TrimSpace(node.Attr("persist_session", "")), "true") {
+		runID := ""
+		if exec != nil && exec.Engine != nil {
+			runID = exec.Engine.Options.RunID
+		}
+		sessionID = stableSessionUUID(runID, node.ID)
+		stageDir := filepath.Join(exec.LogsRoot, node.ID)
+		if isResumeLaunch(stageDir) {
+			sessionMode = "resume"
+		} else {
+			sessionMode = "create"
+		}
+	}
+	command := tmpl.BuildCommandWithMode("", workDir, modelID, effectiveMode, agentName, sessionMode, sessionID)
 	if _, err := h.Tmux.CreateSession(sessionName, workDir, command, env); err != nil {
 		failureReason := fmt.Sprintf("create tmux session: %v", err)
 		emitTmuxPasteFailure(exec, "create_session_failed", node.ID, toolName, sessionName, map[string]any{

@@ -16,9 +16,11 @@ func Codex() Template {
 		Name:       "codex",
 		Binary:     "codex",
 		LogLocator: &agentlog.CodexLogLocator{},
-		BuildArgs: func(prompt, workDir, model, promptMode, agentName string) []string {
-			_ = promptMode  // codex has a single dispatch shape; promptMode is informational here.
-			_ = agentName   // codex has no analogue for claude's --agent; ignored.
+		BuildArgs: func(prompt, workDir, model, promptMode, agentName, sessionMode, sessionID string) []string {
+			_ = promptMode   // codex has a single dispatch shape; promptMode is informational here.
+			_ = agentName    // codex has no analogue for claude's --agent; ignored.
+			_ = sessionMode  // codex has no session-continuation analogue; ignored.
+			_ = sessionID
 			args := []string{"exec", "--sandbox", "workspace-write", "--skip-git-repo-check", "--json", "-c", "web_search=\"disabled\""}
 			if model != "" {
 				args = append(args, "--model", model)

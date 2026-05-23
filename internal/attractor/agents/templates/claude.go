@@ -98,8 +98,25 @@ func Claude() Template {
 // to argv shaping. See ADDENDUM-arg-effective-mode-routing.md for the bug this
 // fixes (env-var override silently emitted tmux_paste-style argv when the
 // template default was tmux_paste).
-func buildClaudeArgs() func(prompt, workDir, model, promptMode, agentName string) []string {
-	return func(prompt, workDir, model, promptMode, agentName string) []string {
+func buildClaudeArgs() func(prompt, workDir, model, promptMode, agentName, sessionMode, sessionID string) []string {
+	return func(prompt, workDir, model, promptMode, agentName, sessionMode, sessionID string) []string {
+		// Session continuation flags. Kilroy decides "create" vs "resume" by
+		// observing whether the stage dir already has prior-launch artifacts
+		// (prompt.md or visit_N/). For nodes NOT opted into persist_session,
+		// sessionMode is empty and no flag is added (default claude semantics:
+		// auto-generated session ID, no resume).
+		sessionFlags := []string{}
+		switch strings.TrimSpace(sessionMode) {
+		case "create":
+			if strings.TrimSpace(sessionID) != "" {
+				sessionFlags = []string{"--session-id", sessionID}
+			}
+		case "resume":
+			if strings.TrimSpace(sessionID) != "" {
+				sessionFlags = []string{"--resume", sessionID}
+			}
+		}
+
 		if promptMode == "tmux_paste" {
 			// Interactive TUI mode: prompt arrives via tmux paste, NOT as a CLI arg.
 			// Drop all headless flags and do NOT append the prompt.
@@ -115,6 +132,7 @@ func buildClaudeArgs() func(prompt, workDir, model, promptMode, agentName string
 			if strings.TrimSpace(agentName) != "" {
 				args = append(args, "--agent", agentName)
 			}
+			args = append(args, sessionFlags...)
 			return args
 		}
 		// Legacy arg/headless mode (promptMode == "" or "arg").
@@ -128,6 +146,7 @@ func buildClaudeArgs() func(prompt, workDir, model, promptMode, agentName string
 		if strings.TrimSpace(agentName) != "" {
 			args = append(args, "--agent", agentName)
 		}
+		args = append(args, sessionFlags...)
 		args = append(args, prompt)
 		return args
 	}
