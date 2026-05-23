@@ -33,9 +33,141 @@ func stableSessionUUID(runID, nodeID string) string {
 	return s[0:8] + "-" + s[8:12] + "-" + s[12:16] + "-" + s[16:20] + "-" + s[20:]
 }
 
-// frontmatterCaptureRE matches a YAML/Markdown frontmatter block:
-// triple-dash, content, triple-dash. Multiline-aware, non-greedy body.
-var frontmatterCaptureRE = regexp.MustCompile(`(?ms)^---\s*\n(.+?)\n---\s*$`)
+// frontmatterMarkerRE matches a line that is exactly `---` (optionally
+// indented with spaces/tabs — claude's TUI pane renders agent output with a
+// leading per-line margin, so a verdict block printed by a tool-restricted
+// agent appears in response.md indented).
+var frontmatterMarkerRE = regexp.MustCompile(`(?m)^[ \t]*---[ \t]*$`)
+
+// claudeTUIFooterRE matches the claude Code TUI footer markers that the
+// substrate captures as part of the tmux pane snapshot after the agent goes
+// idle: the "✻ Cogitated/Brewed/Crunched for ..." trace line, the prompt-back
+// indicator "❯", and the Unicode separator rule that surrounds the agent
+// banner. Used to trim the tail of an unclosed verdict block so the captured
+// body doesn't include these UI artifacts.
+var claudeTUIFooterRE = regexp.MustCompile(`(?m)^\s*(\x{273B}|\x{276F}|\x{2500}{3,})`)
+
+// frontmatterRegions returns the body content of each frontmatter region in
+// document order. Marker lines are paired sequentially: (2k, 2k+1) is a
+// closed block. If there is an odd number of markers, the last one is
+// treated as a tail-unclosed opening whose body runs to EOF — this tolerates
+// the observed claude variance where an agent prints an opening `---` plus
+// verdict content but goes idle before producing the closing marker.
+//
+// We use indexed line-scan pairing rather than a regex with non-greedy
+// content + anchored close: Go's RE2 with non-greedy `.+?` under (?ms)
+// against output containing multiple `---` blocks (e.g. an agent that echoes
+// a prompt template before printing its actual verdict) can in practice
+// over-match across multiple closed blocks, capturing intermediate `---`
+// markers inside the captured body. Line-based pairing is unambiguous.
+func frontmatterRegions(data []byte) [][]byte {
+	locs := frontmatterMarkerRE.FindAllIndex(data, -1)
+	regions := make([][]byte, 0, len(locs)/2+1)
+	i := 0
+	for i+1 < len(locs) {
+		bodyStart := locs[i][1]
+		if bodyStart < len(data) && data[bodyStart] == '\n' {
+			bodyStart++
+		}
+		bodyEnd := locs[i+1][0]
+		if bodyEnd > bodyStart && data[bodyEnd-1] == '\n' {
+			bodyEnd--
+		}
+		regions = append(regions, data[bodyStart:bodyEnd])
+		i += 2
+	}
+	if i < len(locs) {
+		bodyStart := locs[i][1]
+		if bodyStart < len(data) && data[bodyStart] == '\n' {
+			bodyStart++
+		}
+		regions = append(regions, data[bodyStart:])
+	}
+	return regions
+}
+
+// verdictFrontmatterRE matches a `verdict:` line whose value is a single
+// committed word (e.g. `pass`, `fix`, `reject`, `approve`, `accept`, possibly
+// hyphenated like `pass-with-changes`). Accepts both bareword and YAML-quoted
+// forms (`verdict: "fix"`, `verdict: 'pass'`).
+//
+// The value-must-be-a-single-word constraint is what filters out the prompt
+// template echo `verdict: pass | fix` (multi-token, contains spaces and `|`)
+// and `<placeholder>` shapes (start with `<`). We deliberately do NOT
+// hardcode an allowlist of verdict values — claude varies its vocabulary
+// across runs (observed `fix`, `"fix"`, `reject`), and substrate-level
+// vocabulary policy is the wrong place to enforce reviewer-prompt semantics.
+var verdictFrontmatterRE = regexp.MustCompile(`(?m)^\s*verdict:\s*["']?([\w-]+)["']?\s*$`)
+
+// pickVerdictBody locates the agent's actual verdict by anchoring on the
+// `verdict: pass|fix` line itself, not on `---` marker pairing.
+//
+// Real reviewer output contains many stray `---` lines (markdown horizontal
+// rules in analysis prose, quoted code blocks, section dividers between an
+// initial prompt-template echo and the final verdict block, etc.). Sequential
+// pairing of all `---` markers misaligns these stray dividers with real
+// frontmatter open/close markers and produces wrong body regions.
+//
+// Algorithm:
+//  1. Find every `verdict: pass|fix` line in the output.
+//  2. Pick the LAST one (most recent committed verdict).
+//  3. Walk backwards from there to find the nearest `---` line — the open.
+//  4. Walk forwards from there to find the nearest `---` line or EOF — the
+//     close (EOF tolerates claude variance where the agent goes idle before
+//     printing the closing marker).
+//  5. Body is the content between open and close.
+//
+// Returns nil if no concrete verdict is found, or if there is no `---` open
+// marker before the verdict line.
+func pickVerdictBody(data []byte) []byte {
+	verdictLocs := verdictFrontmatterRE.FindAllIndex(data, -1)
+	if len(verdictLocs) == 0 {
+		return nil
+	}
+	last := verdictLocs[len(verdictLocs)-1]
+	markerLocs := frontmatterMarkerRE.FindAllIndex(data, -1)
+	openEnd := -1
+	closeStart := len(data)
+	for _, m := range markerLocs {
+		if m[1] <= last[0] {
+			openEnd = m[1]
+			continue
+		}
+		if m[0] >= last[1] {
+			closeStart = m[0]
+			break
+		}
+	}
+	if openEnd < 0 {
+		return nil
+	}
+	if openEnd < len(data) && data[openEnd] == '\n' {
+		openEnd++
+	}
+	// For tail-unclosed regions (closeStart == len(data)), trim claude TUI
+	// footer that the substrate captures along with the agent's response.
+	// Without this trim, the captured body bleeds into "✻ Crunched for ...",
+	// the "❯" prompt indicator, and the box-drawing separator rule.
+	if closeStart == len(data) {
+		if loc := claudeTUIFooterRE.FindIndex(data[openEnd:closeStart]); loc != nil {
+			closeStart = openEnd + loc[0]
+		}
+	}
+	if closeStart > openEnd && closeStart > 0 && data[closeStart-1] == '\n' {
+		closeStart--
+	}
+	return data[openEnd:closeStart]
+}
+
+// hasValidVerdictFrontmatter returns true if the captured agent output
+// contains a frontmatter region whose body commits to a concrete verdict
+// (`pass` or `fix`). Used by the recovery arm in Execute() to convert
+// sentinel_missing into a synthesized success when the node has opted into
+// capture_frontmatter — for agents whose tools list can't write a status
+// sentinel.
+func hasValidVerdictFrontmatter(output string) bool {
+	return pickVerdictBody([]byte(output)) != nil
+}
 
 // captureFrontmatterIfRequested implements the Unix-pipe pattern for agents
 // whose `tools:` declaration restricts Write/Edit (e.g. claude-code agents
@@ -62,12 +194,26 @@ func captureFrontmatterIfRequested(node *model.Node, exec *engine.Execution, sta
 	if err != nil {
 		return
 	}
-	matches := frontmatterCaptureRE.FindAllSubmatch(data, -1)
-	if len(matches) == 0 {
-		return
+	// Prefer the region that contains a concrete verdict (handles the case
+	// where the agent echoed the prompt template before printing its actual
+	// verdict — the echo would otherwise be picked up as a frontmatter block
+	// but contains only the template placeholder, while the real verdict is
+	// usually in a later region, possibly tail-unclosed due to claude
+	// variance).
+	var body []byte
+	if vb := pickVerdictBody(data); vb != nil {
+		body = vb
+	} else {
+		// Fallback: no verdict-bearing region — preserve the original
+		// Unix-pipe pattern (last frontmatter region of any kind) for
+		// non-verdict uses of capture_frontmatter.
+		regions := frontmatterRegions(data)
+		if len(regions) == 0 {
+			return
+		}
+		body = regions[len(regions)-1]
 	}
-	last := matches[len(matches)-1]
-	out := "---\n" + string(last[1]) + "\n---\n"
+	out := "---\n" + string(body) + "\n---\n"
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return
 	}
@@ -908,6 +1054,43 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 		return runtime.Outcome{
 			Status: runtime.StatusSuccess,
 			Notes:  fmt.Sprintf("agent completed via tmux_paste (%s)", toolName),
+			ContextUpdates: map[string]any{
+				"last_stage":    node.ID,
+				"last_response": engine.Truncate(capturedOutput, 200),
+			},
+		}, nil
+	}
+	// === Frontmatter-as-sentinel recovery ===
+	// For tool-restricted agents (e.g. nw-acceptance-designer-reviewer with
+	// tools: Read, Glob, Grep, Task -- no Write or Bash) that print their
+	// verdict frontmatter to stdout but cannot write the status sentinel
+	// themselves. Opt-in via the node's `capture_frontmatter` attribute. If a
+	// complete verdict frontmatter block is at the tail of response.md, treat
+	// as success: capture the frontmatter to the configured path and return
+	// StatusSuccess. Without this arm, every such agent fails sentinel_missing
+	// even when it completed its work correctly.
+	//
+	// Strictly additive: only activates when
+	//   (1) no sentinel was written (FinalStatusSet=false), AND
+	//   (2) the node opted in via capture_frontmatter, AND
+	//   (3) response.md contains a valid (concrete `verdict: pass|fix`)
+	//       frontmatter block.
+	// Nodes without capture_frontmatter retain identical failure behavior.
+	if !wait.FinalStatusSet && strings.TrimSpace(node.Attr("capture_frontmatter", "")) != "" && hasValidVerdictFrontmatter(capturedOutput) {
+		if exec != nil && exec.Engine != nil {
+			exec.Engine.AppendProgress(map[string]any{
+				"event":      "tmux_paste_success",
+				"subtype":    "frontmatter_synth_sentinel",
+				"node_id":    node.ID,
+				"tool":       toolName,
+				"session":    sessionName,
+				"output_len": len(capturedOutput),
+			})
+		}
+		captureFrontmatterIfRequested(node, exec, filepath.Join(exec.LogsRoot, node.ID))
+		return runtime.Outcome{
+			Status: runtime.StatusSuccess,
+			Notes:  fmt.Sprintf("agent completed via tmux_paste (synthesized sentinel from verdict frontmatter, %s)", toolName),
 			ContextUpdates: map[string]any{
 				"last_stage":    node.ID,
 				"last_response": engine.Truncate(capturedOutput, 200),
