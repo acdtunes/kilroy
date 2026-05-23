@@ -19,6 +19,26 @@ type StageStatusContract struct {
 	Fallbacks      []FallbackStatusPath
 }
 
+// ClearStaleFiles removes the stage status files (primary + fallback) before
+// a new stage starts. The status paths are computed per-worktree, so if a
+// prior stage in the same worktree wrote {"status":"success"} the next
+// stage's race loop would read that leftover content and falsely declare
+// sentinel_success within seconds of launch. Call this at the start of
+// every agent-stage attempt to guarantee the path is empty when the agent
+// begins. Missing-file errors are ignored (clean state already); other I/O
+// errors are returned for the caller to log.
+func (c StageStatusContract) ClearStaleFiles() error {
+	for _, p := range []string{c.PrimaryPath, c.FallbackPath} {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 func BuildStageStatusContract(worktreeDir string) StageStatusContract {
 	wt := strings.TrimSpace(worktreeDir)
 	if wt == "" {

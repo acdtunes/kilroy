@@ -175,6 +175,22 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 		}, nil
 	}
 
+	// CRITICAL: clear leftover stage-status files BEFORE the agent starts.
+	// The status path is per-worktree, so if a prior stage in this worktree
+	// wrote {"status":"success"} the race loop would read that leftover
+	// content within seconds of launch and falsely declare sentinel_success
+	// while the new agent is still loading its skills. Symptom: agent gets
+	// reaped after PostSentinelGrace expiry with zero Write calls in the
+	// session log. (Diagnosed in freshell-acd-frontend run 132540Z where
+	// phase_1_roadmap inherited phase_0_5_design_context's success status.)
+	// Errors are ignored: missing-file is the normal first-stage case;
+	// other I/O errors would also block the race loop from clearing later,
+	// so failing here would just trade a stale-success bug for an opaque
+	// startup crash.
+	if exec != nil {
+		_ = engine.BuildStageStatusContract(exec.WorktreeDir).ClearStaleFiles()
+	}
+
 	// Resolve the effective PromptMode by the ADR-0005 R4 ladder (env >
 	// node attr > template default > "arg" safety fallback) and dispatch on
 	// the result. The defensive `default:` arm is required by architecture-
