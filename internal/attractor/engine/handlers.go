@@ -609,10 +609,15 @@ func (h *CodergenHandler) Execute(ctx context.Context, exec *Execution, node *mo
 		// Copy git-ignored files from each branch worktree into the run
 		// worktree so the merging agent has access to .env / secrets /
 		// build artifacts produced by branch workers.
+		// Shared-isolation branches ran inside exec.WorktreeDir already --
+		// skip them so we don't copy files onto themselves.
 		if exec != nil && exec.Engine != nil && exec.Engine.GitOps != nil {
 			if raw, ok := exec.Context.Get("parallel.results"); ok && raw != nil {
 				if brResults, err := decodeParallelResults(raw); err == nil {
 					for _, br := range brResults {
+						if br.SharedIsolation {
+							continue
+						}
 						if strings.TrimSpace(br.WorktreeDir) == "" {
 							continue
 						}

@@ -37,6 +37,10 @@ type parallelBranchResult struct {
 	Logs           []string            `json:"logs,omitempty"`
 	DurationMS     int64               `json:"duration_ms,omitempty"`
 	Artifacts      map[string][]string `json:"artifacts,omitempty"`
+	// SharedIsolation is true when the branch ran with parallel_isolation="shared"
+	// on its start node -- it has no per-branch worktree or git branch and the
+	// fan-in must skip merge/copy-back work.
+	SharedIsolation bool `json:"shared_isolation,omitempty"`
 }
 
 const (
@@ -372,10 +376,27 @@ func (h *ParallelHandler) runBranch(ctx context.Context, exec *Execution, parall
 		})
 	}
 
+	// parallel_isolation="shared" on the branch start node: reuse the parent
+	// execution's worktree + run branch and skip all per-branch git work.
+	// Designed for read-only fan-out (e.g. blind reviewers) whose only output
+	// is files written into the per-branch logs root, not the workspace.
+	startNode := exec.Graph.Nodes[edge.To]
+	sharedIsolation := startNode != nil && startNode.IsParallelShared()
+	if sharedIsolation {
+		worktreeDir = exec.WorktreeDir
+		branchName = exec.Engine.RunBranch
+	}
+
 	// Prepare branch workspace rooted at the parallel node checkpoint commit.
 	emitBranchProgress("branch_setup_start", nil)
 	_ = os.MkdirAll(branchRoot, 0o755)
-	if exec.Engine.GitOps != nil {
+	switch {
+	case sharedIsolation:
+		emitBranchProgress("branch_setup_shared", map[string]any{
+			"shared_worktree": worktreeDir,
+			"shared_branch":   branchName,
+		})
+	case exec.Engine.GitOps != nil:
 		if gitMu != nil {
 			gitMu.Lock()
 		}
@@ -398,7 +419,7 @@ func (h *ParallelHandler) runBranch(ctx context.Context, exec *Execution, parall
 		if gitMu != nil {
 			gitMu.Unlock()
 		}
-	} else {
+	default:
 		// No-git mode: create an isolated temp directory for the branch.
 		if err := os.MkdirAll(worktreeDir, 0o755); err != nil {
 			return parallelBranchResult{
@@ -419,11 +440,18 @@ func (h *ParallelHandler) runBranch(ctx context.Context, exec *Execution, parall
 	}
 	emitBranchProgress("branch_setup_ready", nil)
 
+	// Shared branches run with GitOps=nil so per-node checkpoints
+	// (engine.go:checkpoint) become no-ops and concurrent shared branches
+	// cannot race on the parent worktree's git state.
+	branchGitOps := exec.Engine.GitOps
+	if sharedIsolation {
+		branchGitOps = nil
+	}
 	branchEng := &Engine{
 		Graph:                      exec.Graph,
 		Options:                    exec.Engine.Options,
 		DotSource:                  exec.Engine.DotSource,
-		GitOps:                     exec.Engine.GitOps,
+		GitOps:                     branchGitOps,
 		RunBranch:                  branchName,
 		WorktreeDir:                worktreeDir,
 		LogsRoot:                   branchRoot,
@@ -473,24 +501,26 @@ func (h *ParallelHandler) runBranch(ctx context.Context, exec *Execution, parall
 		}
 		emitBranchProgress(eventName, extra)
 	}
-	if err := branchEng.materializeBranchStartupInputs(ctx, exec.WorktreeDir, exec.Engine.LogsRoot); err != nil {
-		return parallelBranchResult{
-			BranchKey:   key,
-			BranchName:  branchName,
-			StartNodeID: edge.To,
-			StopNodeID:  joinID,
-			LogsRoot:    branchRoot,
-			WorktreeDir: worktreeDir,
-			Error:       err.Error(),
-			Outcome:     runtime.Outcome{Status: runtime.StatusFail, FailureReason: err.Error()},
+	if !sharedIsolation {
+		if err := branchEng.materializeBranchStartupInputs(ctx, exec.WorktreeDir, exec.Engine.LogsRoot); err != nil {
+			return parallelBranchResult{
+				BranchKey:   key,
+				BranchName:  branchName,
+				StartNodeID: edge.To,
+				StopNodeID:  joinID,
+				LogsRoot:    branchRoot,
+				WorktreeDir: worktreeDir,
+				Error:       err.Error(),
+				Outcome:     runtime.Outcome{Status: runtime.StatusFail, FailureReason: err.Error()},
+			}
 		}
-	}
-	if exec.Engine.GitOps != nil {
-		// Input materialization may overwrite the .git file — repair it.
-		_ = exec.Engine.GitOps.RepairWorktree(exec.Engine.Options.RepoPath, worktreeDir)
-		// Copy gitignored files (e.g. .env, secrets) from the parent worktree.
-		if err := exec.Engine.GitOps.CopyIgnoredFiles(exec.WorktreeDir, worktreeDir); err != nil {
-			emitBranchProgress("branch_ignored_files_warning", map[string]any{"warning": err.Error()})
+		if exec.Engine.GitOps != nil {
+			// Input materialization may overwrite the .git file -- repair it.
+			_ = exec.Engine.GitOps.RepairWorktree(exec.Engine.Options.RepoPath, worktreeDir)
+			// Copy gitignored files (e.g. .env, secrets) from the parent worktree.
+			if err := exec.Engine.GitOps.CopyIgnoredFiles(exec.WorktreeDir, worktreeDir); err != nil {
+				emitBranchProgress("branch_ignored_files_warning", map[string]any{"warning": err.Error()})
+			}
 		}
 	}
 	if branchEng.CXDB != nil {
@@ -546,6 +576,7 @@ func (h *ParallelHandler) runBranch(ctx context.Context, exec *Execution, parall
 	res.StopNodeID = joinID
 	res.LogsRoot = branchRoot
 	res.WorktreeDir = worktreeDir
+	res.SharedIsolation = sharedIsolation
 	if branchEng.CXDB != nil {
 		res.CXDBContextID = branchEng.CXDB.ContextID
 		res.CXDBHeadTurnID = branchEng.CXDB.HeadTurnID
@@ -587,14 +618,18 @@ func (h *FanInHandler) Execute(ctx context.Context, exec *Execution, node *model
 	}
 
 	// Merge the winner branch into the main run workspace.
-	if exec.Engine.GitOps != nil {
+	// Shared-isolation winners already ran inside exec.WorktreeDir, so there
+	// is no per-branch SHA to merge and no separate worktree to copy back.
+	if winner.SharedIsolation {
+		// nothing to merge or copy back; outputs landed in winner.LogsRoot
+	} else if exec.Engine.GitOps != nil {
 		if strings.TrimSpace(winner.HeadSHA) != "" {
 			if err := exec.Engine.GitOps.MergeBranch(exec.WorktreeDir, winner.HeadSHA); err != nil {
 				return runtime.Outcome{Status: runtime.StatusFail, FailureReason: err.Error()}, nil
 			}
 		}
 		// Copy git-ignored files from the winner branch worktree.
-		// .ai/runs/ is excluded — managed by the lineage system below.
+		// .ai/runs/ is excluded -- managed by the lineage system below.
 		if strings.TrimSpace(winner.WorktreeDir) != "" {
 			if err := exec.Engine.GitOps.CopyIgnoredFiles(winner.WorktreeDir, exec.WorktreeDir, ".ai/runs/"); err != nil {
 				exec.Engine.appendProgress(map[string]any{

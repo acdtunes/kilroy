@@ -134,6 +134,25 @@ func (n *Node) Prompt() string {
 	return n.Attr("llm_prompt", "")
 }
 
+// ParallelIsolation returns the requested isolation mode for a parallel branch
+// starting at this node. Default "isolated" gives the branch its own git
+// worktree and branch (the original behavior). Mode "shared" reuses the
+// parent execution's worktree and run branch -- appropriate for read-only
+// fan-out branches whose outputs go to the run logs root rather than to the
+// workspace (e.g. blind reviewer nodes that write a verdict file to
+// $KILROY_STAGE_OUTPUT_DIR but never modify tracked code).
+func (n *Node) ParallelIsolation() string {
+	v := strings.TrimSpace(strings.ToLower(n.Attr("parallel_isolation", "")))
+	if v == "" {
+		return "isolated"
+	}
+	return v
+}
+
+func (n *Node) IsParallelShared() bool {
+	return n.ParallelIsolation() == "shared"
+}
+
 func (n *Node) ClassList() []string {
 	// classes may come from:
 	// - node attr "class" (comma separated)
