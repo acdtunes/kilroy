@@ -121,10 +121,24 @@ func buildClaudeArgs() func(prompt, workDir, model, promptMode, agentName, sessi
 			// Interactive TUI mode: prompt arrives via tmux paste, NOT as a CLI arg.
 			// Drop all headless flags and do NOT append the prompt.
 			args := []string{"--dangerously-skip-permissions"}
-			if model != "" {
-				// Claude CLI uses dashes (claude-sonnet-4-6), not dots (claude-sonnet-4.6).
-				args = append(args, "--model", strings.ReplaceAll(model, ".", "-"))
-			}
+			// `--model` is intentionally OMITTED. Explicit full model IDs
+			// (e.g. claude-opus-4-7) trigger a known Anthropic bug on Max
+			// plan where the requested model is served with the 200K-context
+			// variant instead of the 1M variant -- see anthropics/claude-code
+			// issues #49931 and #55504. The fix is to NOT pass --model and
+			// let claude-code's default resolution pick the latest model
+			// with the correct 1M-context variant on Max plan. The DOT's
+			// model_stylesheet (llm_model attribute) becomes informational
+			// metadata only; the actual model is whatever claude-code's
+			// default selects. Operators who NEED to pin a specific model
+			// can do so via ~/.claude/settings.json or the ANTHROPIC_MODEL
+			// env var, both of which bypass this code path.
+			//
+			// (If a future kilroy release wants to honor a non-default model
+			// per node, the right path is to re-introduce --model behind an
+			// explicit opt-in node attribute, e.g. force_model="true", so the
+			// default path stays bug-safe.)
+			_ = model // intentionally unused in tmux_paste mode (see above)
 			// `--agent <name>` loads ~/.claude/agents/<name>.md as session
 			// identity and body context. Lets DOT prompts stay thin and
 			// delegate methodology to the agent file. Empty string -> no
