@@ -131,6 +131,19 @@ func buildClaudeArgs() func(prompt, workDir, model, promptMode, agentName, sessi
 			// flag added (default claude session).
 			if strings.TrimSpace(agentName) != "" {
 				args = append(args, "--agent", agentName)
+				// Expand the agent's tool set to include Write/Edit/Bash.
+				// Some agent files (e.g. nw-acceptance-designer-reviewer)
+				// declare `tools: Read, Glob, Grep, Task` only -- structurally
+				// incapable of writing their own verdict file. Kilroy's
+				// substrate prompts ask agents to Write to specific paths
+				// (verdict files, roadmap.json, etc.); without expanding the
+				// toolset the agent dispatches via Task subagent (slow,
+				// unreliable, user explicitly rejected) OR goes idle without
+				// writing (observed 2026-05-23 with both reviewers silent
+				// for 47min before stall-kill). Granting the standard
+				// Read/Write/Edit/Glob/Grep/Bash set restores capability;
+				// the agent file's restrictive list becomes advisory.
+				args = append(args, "--allowedTools", "Read,Write,Edit,Glob,Grep,Bash")
 			}
 			args = append(args, sessionFlags...)
 			return args
