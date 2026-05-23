@@ -73,17 +73,20 @@ func Claude() Template {
 		// Post-sentinel grace lets claude run `bd close`, make a final
 		// commit, and exit cleanly after writing the success sentinel.
 		// Without it the race loop's instant teardown kills claude mid-
-		// bd close and the bead is left in_progress — observed in
-		// acd-city-0j7 smoke 4. 5s turned out to be too tight in smoke 6:
-		// claude's bash subprocess wrapper + bd note + bd close
-		// (each ~1s in steady state, more under dolt-server warmup) plus
-		// claude's own result-rendering can comfortably exceed 5s. 60s is
-		// the upper end of "any reasonable post-completion housekeeping"
-		// (per operator); fast agents still exit promptly because the
-		// grace window short-circuits on pane death, so this is a cap not
-		// a floor. A hung agent still pays at most this 60s before the
-		// handler force-destroys and emits tmux_paste_grace_expired.
-		PostSentinelGrace: 180 * time.Second,
+		// bd close and the bead is left in_progress -- observed in
+		// acd-city-0j7 smoke 4. Historical bumps: 5s (too tight under
+		// dolt-server warmup) -> 60s -> 180s. The 180s value was tuned
+		// for agents doing `bd note` + `bd close` chains; the nwave
+		// substrate's agents do none of that -- they write status.json
+		// and verdict/output files BEFORE the sentinel is detected, so
+		// "post-completion housekeeping" here is just claude's own
+		// result-rendering (sub-second). Dropped to 30s: gives ample
+		// headroom for any reasonable cleanup while reclaiming ~12 min
+		// of grace-window wait per Phase 1 fix-loop iteration (4 agent
+		// nodes x 180s -> 4 x 30s). Fast agents still exit on pane death
+		// and short-circuit the window. Hung agents pay 30s before
+		// tmux_paste_grace_expired fires.
+		PostSentinelGrace: 30 * time.Second,
 	}
 }
 
