@@ -62,8 +62,8 @@ func fakeAgentTemplate(scriptPath string) templates.Template {
 	return templates.Template{
 		Name:   "fake",
 		Binary: scriptPath,
-		BuildArgs: func(prompt, workDir, model, promptMode string) []string {
-			_ = promptMode
+		BuildArgs: func(prompt, workDir, model, promptMode, agentName, sessionMode, sessionID string) []string {
+			_, _, _, _ = promptMode, agentName, sessionMode, sessionID
 			return []string{prompt}
 		},
 		BuildEnv: func() map[string]string {
