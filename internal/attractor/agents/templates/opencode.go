@@ -16,8 +16,9 @@ func OpenCode() Template {
 		Name:       "opencode",
 		Binary:     "opencode",
 		LogLocator: &agentlog.OpenCodeLogLocator{},
-		BuildArgs: func(prompt, workDir, model, promptMode string) []string {
-			_ = promptMode // opencode has a single dispatch shape; promptMode is informational here.
+		BuildArgs: func(prompt, workDir, model, promptMode, agentName string) []string {
+			_ = promptMode  // opencode has a single dispatch shape; promptMode is informational here.
+			_ = agentName   // opencode has no analogue for claude's --agent; ignored.
 			args := []string{"run", "--format", "json", "--pure"}
 			if model != "" {
 				// opencode uses provider/model format (e.g. "anthropic/claude-sonnet-4-5").

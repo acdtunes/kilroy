@@ -11,8 +11,9 @@ func Gemini() Template {
 	return Template{
 		Name:   "gemini",
 		Binary: "gemini",
-		BuildArgs: func(prompt, workDir, model, promptMode string) []string {
-			_ = promptMode // gemini has a single dispatch shape; promptMode is informational here.
+		BuildArgs: func(prompt, workDir, model, promptMode, agentName string) []string {
+			_ = promptMode  // gemini has a single dispatch shape; promptMode is informational here.
+			_ = agentName   // gemini has no analogue for claude's --agent; ignored.
 			args := []string{"--auto-accept-all"}
 			if model != "" {
 				args = append(args, "--model", model)

@@ -239,7 +239,10 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 	// belongs to the legacy arg-mode path, so effectiveMode here is always
 	// "arg" in practice — but passing it explicitly makes the wiring testable
 	// and avoids relying on tmpl.PromptMode field state.
-	command := tmpl.BuildCommandWithMode(prompt, exec.WorktreeDir, modelID, effectiveMode)
+	// `agent` DOT-node attribute, when set, becomes `claude --agent <name>` --
+	// loads the agent's identity + body so prompts can be thin.
+	agentName := strings.TrimSpace(node.Attr("agent", ""))
+	command := tmpl.BuildCommandWithMode(prompt, exec.WorktreeDir, modelID, effectiveMode, agentName)
 	// When the template produces structured JSONL output, redirect it to a
 	// known file so the log parser can find it without hunting through
 	// tool-specific directories.
@@ -454,7 +457,8 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 	// prompt) regardless of tmpl.PromptMode field state — same wiring
 	// fix as the legacy path (see ADDENDUM-arg-effective-mode-routing.md).
 	modelID := strings.TrimSpace(node.Attr("llm_model", ""))
-	command := tmpl.BuildCommandWithMode("", workDir, modelID, effectiveMode)
+	agentName := strings.TrimSpace(node.Attr("agent", ""))
+	command := tmpl.BuildCommandWithMode("", workDir, modelID, effectiveMode, agentName)
 	if _, err := h.Tmux.CreateSession(sessionName, workDir, command, env); err != nil {
 		failureReason := fmt.Sprintf("create tmux session: %v", err)
 		emitTmuxPasteFailure(exec, "create_session_failed", node.ID, toolName, sessionName, map[string]any{

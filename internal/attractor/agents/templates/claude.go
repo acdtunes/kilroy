@@ -95,8 +95,8 @@ func Claude() Template {
 // to argv shaping. See ADDENDUM-arg-effective-mode-routing.md for the bug this
 // fixes (env-var override silently emitted tmux_paste-style argv when the
 // template default was tmux_paste).
-func buildClaudeArgs() func(prompt, workDir, model, promptMode string) []string {
-	return func(prompt, workDir, model, promptMode string) []string {
+func buildClaudeArgs() func(prompt, workDir, model, promptMode, agentName string) []string {
+	return func(prompt, workDir, model, promptMode, agentName string) []string {
 		if promptMode == "tmux_paste" {
 			// Interactive TUI mode: prompt arrives via tmux paste, NOT as a CLI arg.
 			// Drop all headless flags and do NOT append the prompt.
@@ -104,6 +104,13 @@ func buildClaudeArgs() func(prompt, workDir, model, promptMode string) []string 
 			if model != "" {
 				// Claude CLI uses dashes (claude-sonnet-4-6), not dots (claude-sonnet-4.6).
 				args = append(args, "--model", strings.ReplaceAll(model, ".", "-"))
+			}
+			// `--agent <name>` loads ~/.claude/agents/<name>.md as session
+			// identity and body context. Lets DOT prompts stay thin and
+			// delegate methodology to the agent file. Empty string -> no
+			// flag added (default claude session).
+			if strings.TrimSpace(agentName) != "" {
+				args = append(args, "--agent", agentName)
 			}
 			return args
 		}
@@ -114,6 +121,9 @@ func buildClaudeArgs() func(prompt, workDir, model, promptMode string) []string 
 		}
 		if model != "" {
 			args = append(args, "--model", strings.ReplaceAll(model, ".", "-"))
+		}
+		if strings.TrimSpace(agentName) != "" {
+			args = append(args, "--agent", agentName)
 		}
 		args = append(args, prompt)
 		return args

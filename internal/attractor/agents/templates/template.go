@@ -15,7 +15,10 @@ type Template struct {
 	// dispatch-time effective PromptMode (resolved from env > node attr > template
 	// default per ADR-0005 R4), NOT necessarily t.PromptMode. Templates that branch
 	// on prompt mode (e.g. claude) MUST consult promptMode; others may ignore it.
-	BuildArgs       func(prompt, workDir, model, promptMode string) []string
+	// agentName is the DOT-node `agent` attribute when set -- templates that map it
+	// to a tool flag (e.g. claude's `--agent <name>`) load that agent's identity +
+	// body so the prompt can stay thin. Empty string when not specified.
+	BuildArgs       func(prompt, workDir, model, promptMode, agentName string) []string
 	BuildEnv        func() map[string]string
 	PrepareSession  func(stageDir string, env map[string]string) error // optional pre-session setup (e.g. write config files)
 	StructuredOutput bool  // when true, command output is JSONL; handler redirects to agent_output.jsonl
@@ -54,7 +57,7 @@ type StartupDialog struct {
 // resolves to a different mode than the template default) should use
 // BuildCommandWithMode.
 func (t *Template) BuildCommand(prompt, workDir, model string) string {
-	return t.BuildCommandWithMode(prompt, workDir, model, t.PromptMode)
+	return t.BuildCommandWithMode(prompt, workDir, model, t.PromptMode, "")
 }
 
 // BuildCommandWithMode constructs the full command string for the template
@@ -64,8 +67,11 @@ func (t *Template) BuildCommand(prompt, workDir, model string) string {
 // BuildArgs without depending on the static t.PromptMode field. Fixes the
 // gap documented in ADDENDUM-arg-effective-mode-routing.md where the legacy
 // arg-mode path silently emitted tmux_paste-style argv.
-func (t *Template) BuildCommandWithMode(prompt, workDir, model, promptMode string) string {
-	args := t.BuildArgs(prompt, workDir, model, promptMode)
+//
+// agentName is the DOT-node `agent` attribute when set; templates that
+// support a named-agent flag (claude: `--agent <name>`) inject it.
+func (t *Template) BuildCommandWithMode(prompt, workDir, model, promptMode, agentName string) string {
+	args := t.BuildArgs(prompt, workDir, model, promptMode, agentName)
 	// Simple shell-safe joining for the tmux respawn-pane command.
 	parts := make([]string, 0, len(args)+1)
 	parts = append(parts, t.Binary)
