@@ -940,6 +940,38 @@ func (e *Engine) runLoop(ctx context.Context, current string, completed []string
 			if edgeErr != nil {
 				return nil, edgeErr
 			}
+			// Multi-parent guard: drop candidate edges whose destination has OTHER
+			// incoming edges from nodes that have NOT yet completed. Without this,
+			// implicit fan-out from N → {A, B} where B has a second parent C (not
+			// yet run) would dispatch B prematurely — B's other prerequisite work
+			// hasn't happened. The dropped edges will fire naturally when their
+			// remaining parents complete (single-edge selection path). See
+			// acd-city-tjg for the freshell-acd-frontend Run 2 incident where
+			// implement_01_04 fan-out alongside implement_01_02 violated its
+			// 01-03 dependency.
+			if len(allEdges) > 1 {
+				completedSet := make(map[string]bool, len(completed))
+				for _, id := range completed {
+					completedSet[id] = true
+				}
+				filtered := allEdges[:0]
+				for _, edge := range allEdges {
+					if edge == nil {
+						continue
+					}
+					if destHasUnsatisfiedParents(e.Graph, edge.To, node.ID, completedSet) {
+						e.appendProgress(map[string]any{
+							"event":       "fan_out_branch_deferred",
+							"source_node": node.ID,
+							"to_node":     edge.To,
+							"reason":      "destination has unsatisfied parent(s); will fire when remaining parents complete",
+						})
+						continue
+					}
+					filtered = append(filtered, edge)
+				}
+				allEdges = filtered
+			}
 			if len(allEdges) > 1 {
 				joinID, joinErr := findJoinNode(e.Graph, allEdges)
 				if joinErr == nil && joinID != "" {
@@ -2427,6 +2459,42 @@ type edgeSelectionMeta struct {
 	Method              string // condition_match, preferred_label, suggested_next_ids, weight, only_edge, fallback
 	CandidatesEvaluated int
 	ConditionsMatched   int
+}
+
+// destHasUnsatisfiedParents reports whether `dest` has at least one incoming
+// edge from a node that is NOT the just-completed source AND NOT in the set
+// of completed nodes. Used to defer implicit fan-out branches whose target is
+// a multi-parent join: when N completes with an edge N → D and D also has an
+// incoming edge from some other node C (not yet run), we must NOT dispatch
+// the N → D branch yet — the engine will dispatch D naturally once C
+// completes (via single-edge selection from C's post-completion path).
+//
+// Semantics: completed includes the just-completed source as a courtesy
+// (callers can pass an unsmoothed set), but we also treat `source` as
+// completed explicitly so callers don't need to mutate the set.
+func destHasUnsatisfiedParents(g *model.Graph, dest, source string, completedSet map[string]bool) bool {
+	if g == nil {
+		return false
+	}
+	incoming := g.Incoming(dest)
+	if len(incoming) <= 1 {
+		// Single-parent destinations never trip this guard — the only
+		// incoming edge is the one we're considering dispatching now.
+		return false
+	}
+	for _, e := range incoming {
+		if e == nil {
+			continue
+		}
+		if e.From == source {
+			continue
+		}
+		if completedSet[e.From] {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // selectAllEligibleEdges returns all edges that are eligible for traversal from the given node.
