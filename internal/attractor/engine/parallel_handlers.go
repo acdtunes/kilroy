@@ -1233,23 +1233,10 @@ func findJoinNode(g *model.Graph, branches []*model.Edge) (string, error) {
 	}
 
 	reachable := make([]map[string]int, 0, len(branches))
-	// Collect the set of branch destinations. A correct join must be STRICTLY
-	// DOWNSTREAM of every branch destination — never one of the destinations
-	// itself. Without this exclusion, a DAG like
-	//     start → a; start → b; a → b; b → exit
-	// (where `b` reaches itself with distance 0 and is reached from `a` with
-	// distance 1) yields `b` as the closest common reachable node — but `b`
-	// is one of the branches, so kilroy ends up executing it in BOTH branch
-	// worktrees instead of treating it as a downstream join. See acd-city-w0o
-	// for the freshell-acd-frontend Run 2 incident where implement_01_04
-	// (a fan-out target reachable from implement_01_02 via implement_01_03)
-	// was wrongly picked as the join.
-	branchDests := make(map[string]bool, len(branches))
 	for _, e := range branches {
 		if e == nil {
 			continue
 		}
-		branchDests[e.To] = true
 		dists := bfsAllDistances(g, e.To)
 		reachable = append(reachable, dists)
 	}
@@ -1260,9 +1247,6 @@ func findJoinNode(g *model.Graph, branches []*model.Edge) (string, error) {
 	// Intersection: nodes reachable from all branches.
 	var cands []cand
 	for id, d0 := range reachable[0] {
-		if branchDests[id] {
-			continue
-		}
 		maxD := d0
 		sumD := d0
 		ok := true
