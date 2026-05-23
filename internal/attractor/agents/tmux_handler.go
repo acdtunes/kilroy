@@ -33,6 +33,57 @@ func stableSessionUUID(runID, nodeID string) string {
 	return s[0:8] + "-" + s[8:12] + "-" + s[12:16] + "-" + s[16:20] + "-" + s[20:]
 }
 
+// frontmatterCaptureRE matches a YAML/Markdown frontmatter block:
+// triple-dash, content, triple-dash. Multiline-aware, non-greedy body.
+var frontmatterCaptureRE = regexp.MustCompile(`(?ms)^---\s*\n(.+?)\n---\s*$`)
+
+// captureFrontmatterIfRequested implements the Unix-pipe pattern for agents
+// whose `tools:` declaration restricts Write/Edit (e.g. claude-code agents
+// scoped to Read/Glob/Grep/Task only -- like nw-acceptance-designer-reviewer).
+// Such agents can't write their verdict file directly; instead they PRINT it
+// to stdout as a `---...---` frontmatter block, and this helper persists the
+// last such block from the agent's response.md to the path declared in the
+// node's `capture_frontmatter` attribute.
+//
+// No-op if the node lacks the attribute (default behavior preserved).
+// Errors are swallowed: failure-to-capture should not fail the stage; if the
+// downstream consumer (e.g. a consolidator) doesn't find the expected file
+// it'll surface as a missing-verdict elsewhere.
+func captureFrontmatterIfRequested(node *model.Node, exec *engine.Execution, stageDir string) {
+	target := strings.TrimSpace(node.Attr("capture_frontmatter", ""))
+	if target == "" {
+		return
+	}
+	if !filepath.IsAbs(target) && exec != nil && strings.TrimSpace(exec.WorktreeDir) != "" {
+		target = filepath.Join(exec.WorktreeDir, target)
+	}
+	respPath := filepath.Join(stageDir, "response.md")
+	data, err := os.ReadFile(respPath)
+	if err != nil {
+		return
+	}
+	matches := frontmatterCaptureRE.FindAllSubmatch(data, -1)
+	if len(matches) == 0 {
+		return
+	}
+	last := matches[len(matches)-1]
+	out := "---\n" + string(last[1]) + "\n---\n"
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return
+	}
+	if err := os.WriteFile(target, []byte(out), 0o644); err != nil {
+		return
+	}
+	if exec != nil && exec.Engine != nil {
+		exec.Engine.AppendProgress(map[string]any{
+			"event":   "stage_frontmatter_captured",
+			"node_id": node.ID,
+			"target":  target,
+			"bytes":   len(out),
+		})
+	}
+}
+
 // isResumeLaunch returns true if a prior agent attempt for this node has
 // already run inside this kilroy run -- detected by the presence of
 // prompt.md at the stage dir root or any visit_N/ subdir. Used to switch
@@ -654,6 +705,12 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 						"output_len": len(capturedOutput),
 					})
 				}
+				// Unix-pipe pattern: persist any stdout-printed verdict
+				// frontmatter to the path the node declared via
+				// `capture_frontmatter`. No-op when absent. Enables agents
+				// whose `tools:` declaration restricts Write/Edit to
+				// communicate verdict files via their stdout response.
+				captureFrontmatterIfRequested(node, exec, stageDir)
 				return runtime.Outcome{
 					Status: runtime.StatusSuccess,
 					Notes:  fmt.Sprintf("agent completed via tmux_paste (%s)", toolName),
@@ -846,6 +903,8 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 				"output_len": len(capturedOutput),
 			})
 		}
+		// Unix-pipe frontmatter capture (see captureFrontmatterIfRequested doc).
+		captureFrontmatterIfRequested(node, exec, filepath.Join(exec.LogsRoot, node.ID))
 		return runtime.Outcome{
 			Status: runtime.StatusSuccess,
 			Notes:  fmt.Sprintf("agent completed via tmux_paste (%s)", toolName),
