@@ -16,3 +16,8 @@
 /dist/
 firebase-debug.log
 .claude/worktrees/
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
