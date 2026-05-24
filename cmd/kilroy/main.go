@@ -127,11 +127,13 @@ func loadEnvFile(args []string) []string {
 // newLayeredRegistry composes the full handler registry from L0 (engine core),
 // L1 (agent capabilities), and L2 (workflow patterns). This is where the
 // layered architecture is wired together at startup.
-func newLayeredRegistry(useTmux bool) *engine.HandlerRegistry {
+// tmuxSocket overrides the default tmux socket when useTmux is true; pass
+// "" to fall back to the KILROY_TMUX_SOCKET env var or the built-in default.
+func newLayeredRegistry(useTmux bool, tmuxSocket string) *engine.HandlerRegistry {
 	reg := engine.NewCoreRegistry()
 	// Layer 1: Agent capabilities.
 	if useTmux {
-		agentHandler := agents.NewTmuxAgentHandler()
+		agentHandler := agents.NewTmuxAgentHandlerWithSocket(tmuxSocket)
 		reg.Register("agent", agentHandler)
 		reg.SetDefault(agentHandler)
 	} else {
@@ -163,7 +165,7 @@ func graphDeclaredInputs(dotSource []byte) bool {
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  kilroy --version")
-	fmt.Fprintln(os.Stderr, "  kilroy [--env-file <path>] attractor run (--graph <file.dot> | --package <dir>) [--tmux] [--detach] [--validate|--preflight|--test-run] [--skip-preflight] [--allow-test-shim] [--confirm-stale-build] [--no-cxdb] [--force-model <provider=model>] [--config <run.yaml>] [--run-id <id>] [--logs-root <dir>] [--input <path|json>] [--prompt-file <file>] [--workspace <dir>] [--label KEY=VALUE ...]")
+	fmt.Fprintln(os.Stderr, "  kilroy [--env-file <path>] attractor run (--graph <file.dot> | --package <dir>) [--tmux] [--tmux-socket <name>] [--detach] [--validate|--preflight|--test-run] [--skip-preflight] [--allow-test-shim] [--confirm-stale-build] [--no-cxdb] [--force-model <provider=model>] [--config <run.yaml>] [--run-id <id>] [--logs-root <dir>] [--input <path|json>] [--prompt-file <file>] [--workspace <dir>] [--label KEY=VALUE ...]")
 	fmt.Fprintln(os.Stderr, "  kilroy attractor resume --logs-root <dir>")
 	fmt.Fprintln(os.Stderr, "  kilroy attractor resume --cxdb <http_base_url> --context-id <id>")
 	fmt.Fprintln(os.Stderr, "  kilroy attractor resume --run-branch <attractor/run/...> [--repo <path>]")
@@ -230,6 +232,7 @@ func attractorRun(args []string) {
 	var workspace string
 	var labelSpecs []string
 	var useTmux bool
+	var tmuxSocket string
 	var skipPreflight bool
 	var packagePath string
 
@@ -314,6 +317,13 @@ func attractorRun(args []string) {
 			labelSpecs = append(labelSpecs, args[i])
 		case "--tmux":
 			useTmux = true
+		case "--tmux-socket":
+			i++
+			if i >= len(args) {
+				fmt.Fprintln(os.Stderr, "--tmux-socket requires a value")
+				os.Exit(1)
+			}
+			tmuxSocket = args[i]
 		case "--skip-preflight":
 			skipPreflight = true
 		case "--package":
@@ -542,6 +552,9 @@ func attractorRun(args []string) {
 		if useTmux {
 			childArgs = append(childArgs, "--tmux")
 		}
+		if tmuxSocket != "" {
+			childArgs = append(childArgs, "--tmux-socket", tmuxSocket)
+		}
 		if skipPreflight {
 			childArgs = append(childArgs, "--skip-preflight")
 		}
@@ -596,7 +609,7 @@ func attractorRun(args []string) {
 			AllowTestShim: allowTestShim,
 			DisableCXDB:   noCXDB,
 			ForceModels:   forceModels,
-			Registry:      newLayeredRegistry(useTmux),
+			Registry:      newLayeredRegistry(useTmux, tmuxSocket),
 			GitOps:        gitOps,
 			OnCXDBStartup: func(info *engine.CXDBStartupInfo) {
 				if info == nil {
@@ -655,7 +668,7 @@ func attractorRun(args []string) {
 		DisableCXDB:   noCXDB,
 		SkipPreflight: skipPreflight,
 		ForceModels:   forceModels,
-		Registry:      newLayeredRegistry(useTmux),
+		Registry:      newLayeredRegistry(useTmux, tmuxSocket),
 		RunDB:         rdb,
 		Inputs:        inputs,
 		Workspace:     workspace,
