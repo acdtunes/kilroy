@@ -1,0 +1,8 @@
+issue_prefix: kr
+issue-prefix: kr
+dolt.auto-start: false
+gc.endpoint_origin: inherited_city
+gc.endpoint_status: verified
+dolt.host: 127.0.0.1
+dolt.port: 3307
+dolt.user: root
