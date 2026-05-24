@@ -1,0 +1,84 @@
+{
+  "feature_id": "bd-stats-cli",
+  "goal": "A small read-only CLI utility that summarises a beads database. Demonstrates the kilroy DELIVER pipeline with 4 steps including a fan-out/fan-in dependency pattern.",
+  "phases": [
+    {
+      "id": "01",
+      "name": "Foundations",
+      "steps": [
+        {
+          "id": "01-01",
+          "name": "Project scaffold and CLI skeleton",
+          "description": "Create the Go module, main entrypoint with subcommand parsing, and a no-op `bd-stats` command that prints version and exits 0.",
+          "acceptance_criteria": [
+            "go.mod exists with module path bd-stats",
+            "go build ./... succeeds",
+            "bd-stats --version prints a version string and exits 0",
+            "bd-stats with no args prints usage and exits 2"
+          ],
+          "implementation_scope": [
+            "go.mod",
+            "cmd/bd-stats/main.go",
+            "cmd/bd-stats/main_test.go"
+          ],
+          "dependencies": []
+        },
+        {
+          "id": "01-02",
+          "name": "JSONL reader for .beads/issues.jsonl",
+          "description": "Read-only parser that loads .beads/issues.jsonl into a typed in-memory model. No network or Dolt connection.",
+          "acceptance_criteria": [
+            "issues.Load(path) returns []Issue with no panics on the bundled fixture",
+            "Unknown JSON fields are tolerated, not fatal",
+            "Errors include the line number of the offending record"
+          ],
+          "implementation_scope": [
+            "internal/issues/issue.go",
+            "internal/issues/reader.go",
+            "internal/issues/reader_test.go",
+            "internal/issues/testdata/sample.jsonl"
+          ],
+          "dependencies": []
+        }
+      ]
+    },
+    {
+      "id": "02",
+      "name": "Output modes",
+      "steps": [
+        {
+          "id": "02-01",
+          "name": "Text output: open issues by priority",
+          "description": "Implement bd-stats summary (default text mode) that prints counts of open issues bucketed by priority (P0-P4).",
+          "acceptance_criteria": [
+            "bd-stats summary on the fixture prints a count per priority bucket",
+            "Buckets with zero count still appear (zero-fill)",
+            "Closed issues are excluded from the counts"
+          ],
+          "implementation_scope": [
+            "internal/summary/priority.go",
+            "internal/summary/priority_test.go",
+            "cmd/bd-stats/summary.go"
+          ],
+          "dependencies": ["01-01", "01-02"]
+        },
+        {
+          "id": "02-02",
+          "name": "JSON output mode",
+          "description": "Add --json flag to bd-stats summary that emits the same data as a structured JSON object instead of text.",
+          "acceptance_criteria": [
+            "bd-stats summary --json emits valid JSON parseable by jq",
+            "Schema is documented inline in summary.go's package comment",
+            "--json suppresses non-JSON output entirely (stderr too)"
+          ],
+          "implementation_scope": [
+            "internal/summary/json.go",
+            "internal/summary/json_test.go",
+            "cmd/bd-stats/summary.go"
+          ],
+          "dependencies": ["01-01", "01-02"]
+        }
+      ]
+    }
+  ]
+}

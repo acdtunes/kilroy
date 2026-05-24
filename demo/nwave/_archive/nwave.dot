@@ -1,0 +1,114 @@
+digraph nwave_poc {
+    graph [
+        goal="nWave-on-kilroy PoC: orchestrate Discover → Design → Deliver as a kilroy DOT graph. Beads (bd) holds the persistent backlog between waves. Each agent node runs Claude in a tmux session so an operator can attach and steer mid-run.",
+        rankdir=LR,
+        default_max_retry=2,
+        model_stylesheet="
+            * { llm_model: claude-sonnet-4-6; llm_provider: anthropic; }
+            .heavy { llm_model: claude-opus-4-7; llm_provider: anthropic; }
+        "
+    ]
+
+    start [shape=Mdiamond, label="Start"]
+    exit  [shape=Msquare,  label="Done"]
+
+    // -----------------------------------------------------------------
+    // Wave 0 — Bootstrap beads in the workspace
+    // -----------------------------------------------------------------
+    bd_init [
+        shape=parallelogram,
+        label="bd init",
+        max_retries=0,
+        tool_command="if [ ! -d .beads ]; then bd init --stealth --skip-agents; else echo 'beads already initialized'; fi"
+    ]
+
+    // -----------------------------------------------------------------
+    // Wave 1 — Discover (problem framing)
+    // -----------------------------------------------------------------
+    discover [
+        shape=box,
+        agent_tool="claude",
+        auto_status="true",
+        prompt="You are the DISCOVER wave of an nWave workflow, running as a kilroy sub-agent.\n\nGoal: $goal\n\nSKILL: Read ~/.claude/skills/nw-discover/SKILL.md and follow its workflow. You CANNOT invoke /nw-discover (sub-agents have no Skill tool); the SKILL.md content IS your instructions.\n\nFeature-id for this run: $KILROY_RUN_ID. Write all outputs under docs/feature/$KILROY_RUN_ID/discover/ exactly as the skill specifies.\n\nInput brief: read demo/nwave/feature_brief.md (the PoC seed). If a run-scoped brief exists at docs/feature/$KILROY_RUN_ID/discover/brief.md, prefer that.\n\nNo interactive customer interviewing is available in this PoC. Document assumptions and proxy them through the brief + your own analysis; record this constraint in wave-decisions.md so reviewers know which evidence is real vs. assumed.\n\nDO NOT touch beads — the next kilroy node ingests your outputs into bd.\n\nOn failure write status=fail with failure_reason to $KILROY_STAGE_STATUS_PATH."
+    ]
+
+    ingest_epic [
+        shape=parallelogram,
+        label="bd: create epic",
+        max_retries=0,
+        tool_command="sh demo/nwave/handlers/bd-ingest-epic.sh"
+    ]
+
+    // -----------------------------------------------------------------
+    // Wave 2 — Discuss (JTBD, requirements, stories, acceptance criteria)
+    // -----------------------------------------------------------------
+    discuss [
+        shape=box,
+        agent_tool="claude",
+        auto_status="true",
+        prompt="You are the DISCUSS wave of an nWave workflow, running as a kilroy sub-agent.\n\nGoal: $goal\n\nSKILL: Read ~/.claude/skills/nw-discuss/SKILL.md and follow its workflow. You CANNOT invoke /nw-discuss — read the SKILL.md content as your instructions. Luna (nw-product-owner) is your persona; if needed, also read ~/.claude/agents/nw/nw-product-owner.md.\n\nFeature-id for this run: $KILROY_RUN_ID. Write all outputs under docs/feature/$KILROY_RUN_ID/discuss/ exactly as the skill specifies (requirements.md, user-stories.md, acceptance-criteria.md, story-map.md, prioritization.md, dor-checklist.md, outcome-kpis.md, and any JTBD/journey artifacts you produce).\n\nNON-INTERACTIVE DEFAULTS: there is no human in the loop for this PoC. The skill defines 4 interactive decision points — apply these defaults without prompting and record them in your wave-decisions.md:\n  • Decision 1 (Feature Type): infer from docs/feature/$KILROY_RUN_ID/discover/wave-decisions.md; if unclear, choose 'Backend' for the bd-stats brief in this PoC.\n  • Decision 2 (Walking Skeleton): No — feature scope is bounded.\n  • Decision 3 (UX Research Depth): Lightweight.\n  • Decision 4 (JTBD Analysis): No — skip JTBD, proceed to requirements + acceptance criteria.\nIf DISCOVER evidence contradicts any default, document the conflict in wave-decisions.md and prefer DISCOVER evidence.\n\nDO NOT touch beads — DISCUSS does not create new bd issues; the epic created from DISCOVER already represents this feature. The DESIGN wave's stories.json is what becomes child bd tasks.\n\nOn failure write status=fail with failure_reason to $KILROY_STAGE_STATUS_PATH."
+    ]
+
+    // -----------------------------------------------------------------
+    // Wave 3 — Design (architecture + story decomposition)
+    // -----------------------------------------------------------------
+    design [
+        shape=box,
+        class="heavy",
+        agent_tool="claude",
+        auto_status="true",
+        prompt="You are the DESIGN wave of an nWave workflow, running as a kilroy sub-agent.\n\nGoal: $goal\n\nSKILL: Read ~/.claude/skills/nw-design/SKILL.md and follow its workflow. You CANNOT invoke /nw-design — read the SKILL.md content as your instructions.\n\nFeature-id for this run: $KILROY_RUN_ID. Write architecture outputs under docs/feature/$KILROY_RUN_ID/design/ exactly as the skill specifies (architecture-design.md, technology-stack.md, component-boundaries.md, wave-decisions.md, ADRs, etc.).\n\nPRIOR WAVES: DISCOVER outputs are at docs/feature/$KILROY_RUN_ID/discover/ and DISCUSS outputs (requirements.md, user-stories.md, acceptance-criteria.md, …) are at docs/feature/$KILROY_RUN_ID/discuss/. The skill's Prior Wave Consultation step will find them.\n\nADDITIONAL OUTPUT for the beads-backed deliver wave: after producing the architecture, also write docs/feature/$KILROY_RUN_ID/design/stories.json — a JSON array decomposing the architecture into 2-4 ordered implementation stories that the deliver workers will claim from beads:\n  [ { \"title\": \"...\", \"description\": \"...\", \"acceptance\": [\"...\"], \"priority\": 0 } ]\nLower priority = higher importance (bd-style). Order them so foundational items come first.\n\nDO NOT touch beads — the next node ingests stories.json into bd.\n\nOn failure write status=fail with failure_reason to $KILROY_STAGE_STATUS_PATH."
+    ]
+
+    ingest_stories [
+        shape=parallelogram,
+        label="bd: create stories",
+        max_retries=0,
+        tool_command="sh demo/nwave/handlers/bd-ingest-stories.sh"
+    ]
+
+    // -----------------------------------------------------------------
+    // Wave 3 — Deliver (fixed worker pool, each loops on bd ready)
+    // -----------------------------------------------------------------
+    deliver_worker_1 [
+        shape=box,
+        agent_tool="claude",
+        auto_status="true",
+        prompt="You are deliver-worker-1, one of two parallel workers in the DELIVER wave.\n\nSKILL + AGENT: Read ~/.claude/skills/nw-execute/SKILL.md to understand the dispatch contract, AND ~/.claude/agents/nw/nw-software-crafter.md for the TDD execution contract you will follow per story. You CANNOT invoke /nw-execute or @nw-software-crafter — read both files as your instructions.\n\nFeature-id for this run: $KILROY_RUN_ID.\n\nDISPATCH SOURCE OVERRIDE: nw-execute normally reads step context from docs/feature/$KILROY_RUN_ID/deliver/roadmap.json. In this PoC the dispatch source is BEADS, not roadmap.json. Translate as follows for each iteration:\n\n  1. Run: bd ready --json --limit 1\n  2. If the result is empty, write 'queue drained' and exit success.\n  3. Atomically claim the top issue:  bd update $ID --claim --assignee deliver-worker-1\n     (where $ID is the issue's id; --claim is atomic, so collisions with deliver-worker-2 resolve safely)\n  4. Run: bd show $ID --json — this JSON IS the step context (title, description, acceptance criteria).\n  5. Implement the story following the TDD phases from the crafter skill. Stay within the issue's acceptance criteria; do not expand scope.\n  6. On success: bd close $ID --comment 'implemented by deliver-worker-1'\n  7. On failure: do NOT close. Write status=fail with failure_reason to $KILROY_STAGE_STATUS_PATH and exit.\n  8. Otherwise loop to step 1."
+    ]
+
+    deliver_worker_2 [
+        shape=box,
+        agent_tool="claude",
+        auto_status="true",
+        prompt="You are deliver-worker-2, one of two parallel workers in the DELIVER wave.\n\nSKILL + AGENT: Read ~/.claude/skills/nw-execute/SKILL.md to understand the dispatch contract, AND ~/.claude/agents/nw/nw-software-crafter.md for the TDD execution contract you will follow per story. You CANNOT invoke /nw-execute or @nw-software-crafter — read both files as your instructions.\n\nFeature-id for this run: $KILROY_RUN_ID.\n\nDISPATCH SOURCE OVERRIDE: nw-execute normally reads step context from docs/feature/$KILROY_RUN_ID/deliver/roadmap.json. In this PoC the dispatch source is BEADS, not roadmap.json. Translate as follows for each iteration:\n\n  1. Run: bd ready --json --limit 1\n  2. If the result is empty, write 'queue drained' and exit success.\n  3. Atomically claim the top issue:  bd update $ID --claim --assignee deliver-worker-2\n     (where $ID is the issue's id; --claim is atomic, so collisions with deliver-worker-1 resolve safely)\n  4. Run: bd show $ID --json — this JSON IS the step context (title, description, acceptance criteria).\n  5. Implement the story following the TDD phases from the crafter skill. Stay within the issue's acceptance criteria; do not expand scope.\n  6. On success: bd close $ID --comment 'implemented by deliver-worker-2'\n  7. On failure: do NOT close. Write status=fail with failure_reason to $KILROY_STAGE_STATUS_PATH and exit.\n  8. Otherwise loop to step 1."
+    ]
+
+    deliver_join [shape=point, width=0.15, label=""]
+
+    // -----------------------------------------------------------------
+    // Wave 4 — Verify (queue actually drained)
+    // -----------------------------------------------------------------
+    verify_drained [
+        shape=parallelogram,
+        label="bd: queue drained?",
+        max_retries=0,
+        tool_command="REMAINING=$(bd ready --json | jq 'length'); if [ \"$REMAINING\" -eq 0 ]; then echo 'queue drained'; else echo \"$REMAINING issues still ready\" >&2; exit 1; fi"
+    ]
+
+    // -----------------------------------------------------------------
+    // Edges
+    // -----------------------------------------------------------------
+    start -> bd_init
+    bd_init -> discover
+    discover -> ingest_epic
+    ingest_epic -> discuss
+    discuss -> design
+    design -> ingest_stories
+    ingest_stories -> deliver_worker_1
+    ingest_stories -> deliver_worker_2
+    deliver_worker_1 -> deliver_join
+    deliver_worker_2 -> deliver_join
+    deliver_join -> verify_drained
+    verify_drained -> exit
+}
