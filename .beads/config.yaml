@@ -3,6 +3,7 @@ issue-prefix: kr
 dolt.auto-start: false
 gc.endpoint_origin: inherited_city
 gc.endpoint_status: verified
+types.custom: molecule,convoy,message,event,gate,merge-request,agent,role,rig,session,spec,convergence,step
 dolt.host: 127.0.0.1
 dolt.port: 3307
 dolt.user: root
