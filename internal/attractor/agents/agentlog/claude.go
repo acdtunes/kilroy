@@ -70,14 +70,15 @@ func (l *ClaudeLogLocator) TailDir(workDir, stageDir string) (string, error) {
 }
 
 // claudeProjectDir returns the Claude projects directory for a working directory.
-// Claude encodes the path by replacing / with - and prefixing with -.
+// Claude encodes the path by replacing both / and . with -, which yields the
+// leading - prefix automatically (since absolute paths start with /).
 func claudeProjectDir(workDir string) string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
-	// Claude's path encoding: absolute path with / replaced by -.
-	encoded := strings.ReplaceAll(workDir, "/", "-")
+	// Claude's path encoding: absolute path with / and . both replaced by -.
+	encoded := strings.NewReplacer("/", "-", ".", "-").Replace(workDir)
 	return filepath.Join(home, ".claude", "projects", encoded)
 }
 

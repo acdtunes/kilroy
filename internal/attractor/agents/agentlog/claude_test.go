@@ -157,6 +157,34 @@ func TestClaudeLogLocator_TailDir_IgnoresStageDir(t *testing.T) {
 	}
 }
 
+func TestClaudeProjectDir_EncodesDotsAndSlashes(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("could not determine home directory for test")
+	}
+	cases := []struct {
+		in, want string
+	}{
+		{
+			"/Users/andres.dandrea/IdeaProjects/acd-city",
+			filepath.Join(home, ".claude/projects/-Users-andres-dandrea-IdeaProjects-acd-city"),
+		},
+		{
+			"/Users/x/projects/y/.worktrees/z",
+			filepath.Join(home, ".claude/projects/-Users-x-projects-y--worktrees-z"),
+		},
+		{
+			"/Users/andres.dandrea/IdeaProjects/acd-city/.nwave/runs/X/worktree",
+			filepath.Join(home, ".claude/projects/-Users-andres-dandrea-IdeaProjects-acd-city--nwave-runs-X-worktree"),
+		},
+	}
+	for _, c := range cases {
+		if got := claudeProjectDir(c.in); got != c.want {
+			t.Errorf("claudeProjectDir(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
 func TestFormatToolCall(t *testing.T) {
 	tests := []struct {
 		name   string
