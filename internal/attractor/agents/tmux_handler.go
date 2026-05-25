@@ -558,13 +558,20 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 	// Start real-time log tailer if structured output is enabled.
 	// Emits agent events to RunLog as they appear, rather than waiting
 	// for completion. Works for any CLI tool that writes JSONL.
+	//
+	// Tail the directory containing the agent output file, not just the file
+	// itself: when the agent dispatches a Task subagent, the subagent writes
+	// its own JSONL alongside the parent (e.g. subagents/agent-<id>.jsonl).
+	// Tailing the directory recursively keeps the stall watchdog ticking
+	// during subagent activity.
 	var tailCancel context.CancelFunc
 	if tmpl.StructuredOutput && exec.Engine != nil && exec.Engine.RunLog != nil {
 		lineParser := agentlog.LineParserForTool(tmpl.Name)
 		if lineParser != nil {
 			tailCtx, cancel := context.WithCancel(ctx)
 			tailCancel = cancel
-			go agentlog.TailJSONL(tailCtx, agentOutputPath, lineParser, func(ev agentlog.AgentEvent) {
+			tailDir := filepath.Dir(agentOutputPath)
+			go agentlog.TailJSONLDirectory(tailCtx, tailDir, lineParser, func(ev agentlog.AgentEvent) {
 				exec.Engine.RunLog.Info("agent", node.ID, ev.Type, ev.Message, ev.Data)
 				exec.Engine.TickStallWatchdog()
 			}, agentlog.TailConfig{PollInterval: 500 * time.Millisecond})

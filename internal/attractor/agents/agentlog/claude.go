@@ -16,24 +16,26 @@ type ClaudeLogLocator struct{}
 
 // FindLog locates the most recently modified JSONL file in Claude's project directory
 // for the given working directory, filtering to files modified after startedAfter.
+// Includes JSONL files in subdirectories (e.g. subagents/).
 func (l *ClaudeLogLocator) FindLog(workDir string, startedAfter time.Time) (string, error) {
 	projectDir := claudeProjectDir(workDir)
 	if projectDir == "" {
 		return "", fmt.Errorf("could not determine Claude project directory for %s", workDir)
 	}
 
-	entries, err := os.ReadDir(projectDir)
-	if err != nil {
+	if _, err := os.Stat(projectDir); err != nil {
 		return "", fmt.Errorf("read Claude project dir %s: %w", projectDir, err)
+	}
+
+	files, err := scanJSONLFiles(projectDir)
+	if err != nil {
+		return "", fmt.Errorf("scan Claude project dir %s: %w", projectDir, err)
 	}
 
 	var best string
 	var bestMod time.Time
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
-			continue
-		}
-		info, err := e.Info()
+	for _, path := range files {
+		info, err := os.Stat(path)
 		if err != nil {
 			continue
 		}
@@ -42,37 +44,8 @@ func (l *ClaudeLogLocator) FindLog(workDir string, startedAfter time.Time) (stri
 			continue
 		}
 		if best == "" || mod.After(bestMod) {
-			best = filepath.Join(projectDir, e.Name())
+			best = path
 			bestMod = mod
-		}
-	}
-
-	// Also check subdirectories (subagents, etc).
-	subdirs, _ := os.ReadDir(projectDir)
-	for _, sd := range subdirs {
-		if !sd.IsDir() {
-			continue
-		}
-		subEntries, err := os.ReadDir(filepath.Join(projectDir, sd.Name()))
-		if err != nil {
-			continue
-		}
-		for _, e := range subEntries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
-				continue
-			}
-			info, err := e.Info()
-			if err != nil {
-				continue
-			}
-			mod := info.ModTime()
-			if !startedAfter.IsZero() && mod.Before(startedAfter) {
-				continue
-			}
-			if best == "" || mod.After(bestMod) {
-				best = filepath.Join(projectDir, sd.Name(), e.Name())
-				bestMod = mod
-			}
 		}
 	}
 

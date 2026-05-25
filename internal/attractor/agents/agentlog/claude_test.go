@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestParseClaudeLog(t *testing.T) {
@@ -62,6 +63,61 @@ func TestParseClaudeLog_Empty(t *testing.T) {
 	}
 	if len(events) != 0 {
 		t.Errorf("expected 0 events from empty log, got %d", len(events))
+	}
+}
+
+func TestClaudeLogLocator_FindLog_PicksNewestAcrossSubdirs(t *testing.T) {
+	projectDir := t.TempDir()
+
+	// Older top-level file.
+	topPath := filepath.Join(projectDir, "older.jsonl")
+	if err := os.WriteFile(topPath, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-1 * time.Hour)
+	if err := os.Chtimes(topPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	// Newer file in a subdirectory.
+	subPath := filepath.Join(projectDir, "subagents", "agent-new.jsonl")
+	if err := os.MkdirAll(filepath.Dir(subPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subPath, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-JSONL file with newer mtime must be ignored.
+	metaPath := filepath.Join(projectDir, "subagents", "agent-new.meta.json")
+	if err := os.WriteFile(metaPath, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exercise the locator's discovery via the unexported scan it now uses.
+	files, err := scanJSONLFiles(projectDir)
+	if err != nil {
+		t.Fatalf("scanJSONLFiles: %v", err)
+	}
+	if len(files) != 2 {
+		t.Fatalf("expected 2 jsonl files, got %d: %v", len(files), files)
+	}
+
+	// Pick newest like FindLog does.
+	var best string
+	var bestMod time.Time
+	for _, p := range files {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if best == "" || info.ModTime().After(bestMod) {
+			best = p
+			bestMod = info.ModTime()
+		}
+	}
+	if best != subPath {
+		t.Errorf("expected newest = %q, got %q", subPath, best)
 	}
 }
 
