@@ -14,6 +14,14 @@ import (
 // CodexLogLocator finds Codex CLI conversation log files.
 type CodexLogLocator struct{}
 
+// TailDir returns the stage directory — codex's stdout is redirected into
+// <stageDir>/agent_output.jsonl, so the realtime tailer watches stageDir.
+// workDir is irrelevant here. Returned path may not exist yet; the caller
+// waits for it.
+func (l *CodexLogLocator) TailDir(workDir, stageDir string) (string, error) {
+	return stageDir, nil
+}
+
 // FindLog locates the most recently modified Codex log file.
 func (l *CodexLogLocator) FindLog(workDir string, startedAfter time.Time) (string, error) {
 	home, err := os.UserHomeDir()

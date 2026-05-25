@@ -47,6 +47,14 @@ type LogLocator interface {
 	// FindLog returns the path to the most recent conversation log
 	// for an execution that started at startedAfter in the given workDir.
 	FindLog(workDir string, startedAfter time.Time) (string, error)
+	// TailDir returns the directory the realtime tailer should watch for
+	// the agent's structured conversation output. For tools whose stdout is
+	// redirected to <stageDir>/agent_output.jsonl this is stageDir. For
+	// tools that write to a tool-managed location (e.g. Claude Code's
+	// ~/.claude/projects/<encoded-workdir>/) this is that location. The
+	// returned directory may not exist yet when called — the tailer is
+	// responsible for waiting on it.
+	TailDir(workDir, stageDir string) (string, error)
 }
 
 // StartupDialog describes an interactive dialog that must be dismissed at startup.

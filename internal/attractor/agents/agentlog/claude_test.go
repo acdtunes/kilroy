@@ -121,6 +121,42 @@ func TestClaudeLogLocator_FindLog_PicksNewestAcrossSubdirs(t *testing.T) {
 	}
 }
 
+func TestClaudeLogLocator_TailDir_ReturnsClaudeProjectDir(t *testing.T) {
+	loc := &ClaudeLogLocator{}
+	workDir := "/Users/example/code/myproject"
+
+	got, err := loc.TailDir(workDir, "/tmp/stage-irrelevant")
+	if err != nil {
+		t.Fatalf("TailDir returned error: %v", err)
+	}
+
+	want := claudeProjectDir(workDir)
+	if want == "" {
+		t.Skip("could not determine home directory for test")
+	}
+	if got != want {
+		t.Errorf("TailDir: got %q, want %q", got, want)
+	}
+}
+
+func TestClaudeLogLocator_TailDir_IgnoresStageDir(t *testing.T) {
+	// The Claude project dir is derived from workDir alone — stageDir is irrelevant.
+	loc := &ClaudeLogLocator{}
+	workDir := "/Users/example/code/myproject"
+
+	a, err := loc.TailDir(workDir, "/tmp/stageA")
+	if err != nil {
+		t.Fatalf("TailDir(A) returned error: %v", err)
+	}
+	b, err := loc.TailDir(workDir, "/tmp/stageB")
+	if err != nil {
+		t.Fatalf("TailDir(B) returned error: %v", err)
+	}
+	if a != b {
+		t.Errorf("TailDir should not depend on stageDir; got %q vs %q", a, b)
+	}
+}
+
 func TestFormatToolCall(t *testing.T) {
 	tests := []struct {
 		name   string

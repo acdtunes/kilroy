@@ -55,6 +55,20 @@ func (l *ClaudeLogLocator) FindLog(workDir string, startedAfter time.Time) (stri
 	return best, nil
 }
 
+// TailDir returns the Claude projects directory for workDir — the location
+// where Claude Code writes its live conversation JSONL (and any subagent
+// JSONLs beneath it). The directory may not exist yet when called; the
+// caller (TailJSONLDirectory) waits for it to appear before scanning.
+// stageDir is ignored — Claude does not write into the stage dir because
+// claude is launched as a TUI rather than via stdout-redirected exec.
+func (l *ClaudeLogLocator) TailDir(workDir, stageDir string) (string, error) {
+	dir := claudeProjectDir(workDir)
+	if dir == "" {
+		return "", fmt.Errorf("could not determine Claude project directory for %s", workDir)
+	}
+	return dir, nil
+}
+
 // claudeProjectDir returns the Claude projects directory for a working directory.
 // Claude encodes the path by replacing / with - and prefixing with -.
 func claudeProjectDir(workDir string) string {

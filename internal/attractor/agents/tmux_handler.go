@@ -559,11 +559,19 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 	// Emits agent events to RunLog as they appear, rather than waiting
 	// for completion. Works for any CLI tool that writes JSONL.
 	//
-	// Tail the directory containing the agent output file, not just the file
-	// itself: when the agent dispatches a Task subagent, the subagent writes
-	// its own JSONL alongside the parent (e.g. subagents/agent-<id>.jsonl).
-	// Tailing the directory recursively keeps the stall watchdog ticking
-	// during subagent activity.
+	// Tail the directory containing the agent's structured output, not the
+	// agent_output.jsonl file: when the agent dispatches a Task subagent,
+	// the subagent writes its own JSONL alongside the parent. Tailing the
+	// directory recursively keeps the stall watchdog ticking during subagent
+	// activity.
+	//
+	// The directory is tool-specific: codex/opencode redirect stdout into
+	// <stageDir>/agent_output.jsonl so the stage dir is the right place to
+	// watch; claude is launched as a TUI and writes its JSONL into
+	// ~/.claude/projects/<encoded-workdir>/ instead. The template's
+	// LogLocator.TailDir resolves the right path. Fall back to the file's
+	// directory if the locator is missing or errors — preserves prior
+	// behavior for any tool without a locator.
 	var tailCancel context.CancelFunc
 	if tmpl.StructuredOutput && exec.Engine != nil && exec.Engine.RunLog != nil {
 		lineParser := agentlog.LineParserForTool(tmpl.Name)
@@ -571,6 +579,11 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 			tailCtx, cancel := context.WithCancel(ctx)
 			tailCancel = cancel
 			tailDir := filepath.Dir(agentOutputPath)
+			if tmpl.LogLocator != nil {
+				if resolved, err := tmpl.LogLocator.TailDir(exec.WorktreeDir, stageDir); err == nil && resolved != "" {
+					tailDir = resolved
+				}
+			}
 			go agentlog.TailJSONLDirectory(tailCtx, tailDir, lineParser, func(ev agentlog.AgentEvent) {
 				exec.Engine.RunLog.Info("agent", node.ID, ev.Type, ev.Message, ev.Data)
 				exec.Engine.TickStallWatchdog()

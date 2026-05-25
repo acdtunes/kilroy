@@ -14,6 +14,14 @@ import (
 // OpenCodeLogLocator finds OpenCode CLI conversation log files.
 type OpenCodeLogLocator struct{}
 
+// TailDir returns the stage directory — opencode's stdout is redirected into
+// <stageDir>/agent_output.jsonl, so the realtime tailer watches stageDir.
+// workDir is irrelevant here. Returned path may not exist yet; the caller
+// waits for it.
+func (l *OpenCodeLogLocator) TailDir(workDir, stageDir string) (string, error) {
+	return stageDir, nil
+}
+
 // FindLog locates the most recently modified OpenCode log file.
 func (l *OpenCodeLogLocator) FindLog(workDir string, startedAfter time.Time) (string, error) {
 	home, err := os.UserHomeDir()
