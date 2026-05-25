@@ -117,6 +117,14 @@ func AddAll(worktreeDir string) error {
 
 // AddAllWithExcludes stages all changes except paths matching provided git
 // pathspec globs via :(exclude)<glob>.
+//
+// When `.` is paired with exclude pathspecs, git treats the invocation as an
+// explicit add and refuses to silently skip top-level paths already covered
+// by .gitignore — it emits a "paths are ignored by .gitignore" warning and
+// exits non-zero even though staging completes correctly. Since the caller
+// has already declared intent to exclude such paths via the pathspec list,
+// this warning is benign: tolerate it and return nil. Genuine git errors
+// (other stderr content) still surface.
 func AddAllWithExcludes(worktreeDir string, excludes []string) error {
 	args := []string{"add", "-A", "--", "."}
 	for _, p := range excludes {
@@ -130,8 +138,47 @@ func AddAllWithExcludes(worktreeDir string, excludes []string) error {
 		}
 		args = append(args, ":(glob,exclude)"+p)
 	}
-	_, _, err := runGit(worktreeDir, args...)
+	_, stderr, err := runGit(worktreeDir, args...)
+	if err != nil && isOnlyGitignoredPathsWarning(stderr) {
+		return nil
+	}
 	return err
+}
+
+// isOnlyGitignoredPathsWarning reports whether the given git stderr consists
+// solely of the non-fatal "paths are ignored by .gitignore" advisory. The
+// warning lists ignored paths and emits one or more `hint:` lines; any other
+// content indicates a real failure that must surface to the caller.
+func isOnlyGitignoredPathsWarning(stderr string) bool {
+	trimmed := strings.TrimSpace(stderr)
+	if trimmed == "" {
+		return false
+	}
+	if !strings.Contains(trimmed, "paths are ignored by") &&
+		!strings.Contains(trimmed, "paths is ignored by") {
+		return false
+	}
+	for _, line := range strings.Split(trimmed, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "hint:") {
+			continue
+		}
+		if strings.HasPrefix(line, "The following paths are ignored by") ||
+			strings.HasPrefix(line, "The following path is ignored by") {
+			continue
+		}
+		// Remaining lines are the path listing itself — these are short
+		// path tokens without a leading verb. Treat them as part of the
+		// benign warning. If git ever adds a genuine error line to the
+		// same stderr stream, it will start with "fatal:" or "error:".
+		if strings.HasPrefix(line, "fatal:") || strings.HasPrefix(line, "error:") {
+			return false
+		}
+	}
+	return true
 }
 
 func CommitAllowEmpty(worktreeDir, message string) (string, error) {
