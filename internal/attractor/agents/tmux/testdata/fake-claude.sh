@@ -497,6 +497,26 @@ case "$mode" in
     fi
     while true; do sleep 1; done ;;
 
+  ready_then_print_status_no_write)
+    # Sentinel-mode agent that misread the status contract prompt: prints
+    # PromptPrefix so WaitForReady passes, switches the PTY to raw mode so
+    # the handler's bracketed-paste bytes don't echo into the pane (real
+    # CLIs like claude do this; without it the cooked-mode echo would
+    # display the paste AFTER our JSON and break the "final-line" anchor),
+    # then prints `Done.\n{"status":"success"}\n` to /dev/tty as the final
+    # non-whitespace lines and idles forever WITHOUT writing
+    # KILROY_STAGE_STATUS_PATH. The handler's printed-status-JSON synth arm
+    # must recover this into a success Outcome by anchoring on the final
+    # line of the captured pane output.
+    promptPrefix="${FAKE_PROMPT_PREFIX:-\xe2\x9d\xaf}"
+    printf '%b\n' "${promptPrefix}" > /dev/tty
+    stty raw -echo 2>/dev/null || true
+    sleep 0.5
+    printf 'Done.\r\n' > /dev/tty
+    printf '{"status":"success"}\r\n' > /dev/tty
+    # Explicitly do NOT write KILROY_STAGE_STATUS_PATH — the whole point.
+    while true; do sleep 1; done ;;
+
   *)
     printf 'fake-claude: unknown mode=%s\n' "$mode" >&2
     exit 99 ;;

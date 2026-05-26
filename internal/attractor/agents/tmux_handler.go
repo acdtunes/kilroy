@@ -169,6 +169,89 @@ func hasValidVerdictFrontmatter(output string) bool {
 	return pickVerdictBody([]byte(output)) != nil
 }
 
+// printedStatusJSON carries the synthesized sentinel content for an agent
+// that PRINTED the status JSON to stdout instead of using its Write tool to
+// create the file at $KILROY_STAGE_STATUS_PATH. The raw JSON line is
+// preserved verbatim so the synth arm can persist it to the primary
+// sentinel path, and the parsed outcome carries the same shape as a real
+// sentinel read so callers can dispatch on Status/FailureReason/... uniformly.
+type printedStatusJSON struct {
+	// RawJSON is the trimmed final-line JSON text exactly as it appeared in
+	// the agent's captured output. Written to the sentinel path so post-run
+	// inspection of status.json carries the agent's own bytes.
+	RawJSON string
+	// Outcome is the parsed shape: same Status/FailureReason/FailureSubtype/
+	// FailureClass fields as tryReadStageStatus produces.
+	Outcome stageStatusReadOutcome
+}
+
+// extractPrintedStatusJSON inspects the captured agent output and returns
+// a non-nil result iff its FINAL non-whitespace line is a valid status JSON
+// payload (per the same lenient schema as tryReadStageStatus). Returns nil
+// for any of:
+//   - empty / whitespace-only output
+//   - last non-whitespace line is not valid JSON
+//   - parsed JSON missing required "status" field
+//   - "status" value not in {success, fail, failure}
+//   - JSON appears in the output but is NOT the final non-whitespace line
+//
+// Strictly read-only: no IO, no globals. Pairs with the synth arm in
+// runTmuxPasteArm that recovers sentinel_missing failures into successes
+// (or honors agent-reported fails) when the printed-JSON shape is present.
+//
+// Why anchor on the FINAL line: the prompt template instructs the agent to
+// emit `{"status":"success"}` as a terminal commitment. Treating earlier
+// occurrences as completion would let a quoted prompt-template echo or an
+// in-progress narration ("I will write {\"status\":\"success\"} once...")
+// short-circuit the race loop. Last-line discipline mirrors the
+// commit-discipline of writing the sentinel file itself.
+func extractPrintedStatusJSON(output string) *printedStatusJSON {
+	trimmed := strings.TrimRight(output, " \t\r\n")
+	if trimmed == "" {
+		return nil
+	}
+	// Find the start of the final line (after the last newline, or the
+	// whole string if none).
+	lastNL := strings.LastIndex(trimmed, "\n")
+	lineStart := 0
+	if lastNL >= 0 {
+		lineStart = lastNL + 1
+	}
+	lastLine := strings.TrimSpace(trimmed[lineStart:])
+	if lastLine == "" {
+		return nil
+	}
+	var payload struct {
+		Status         string `json:"status"`
+		FailureReason  string `json:"failure_reason"`
+		FailureSubtype string `json:"failure_subtype"`
+		FailureClass   string `json:"failure_class"`
+	}
+	if err := json.Unmarshal([]byte(lastLine), &payload); err != nil {
+		return nil
+	}
+	status := strings.TrimSpace(payload.Status)
+	if status == "" {
+		return nil
+	}
+	switch strings.ToLower(status) {
+	case "success", "fail", "failure":
+		// recognized enum
+	default:
+		return nil
+	}
+	return &printedStatusJSON{
+		RawJSON: lastLine,
+		Outcome: stageStatusReadOutcome{
+			Present:        true,
+			Status:         status,
+			FailureReason:  strings.TrimSpace(payload.FailureReason),
+			FailureSubtype: strings.TrimSpace(payload.FailureSubtype),
+			FailureClass:   strings.TrimSpace(payload.FailureClass),
+		},
+	}
+}
+
 // captureFrontmatterIfRequested implements the Unix-pipe pattern for agents
 // whose `tools:` declaration restricts Write/Edit (e.g. claude-code agents
 // scoped to Read/Glob/Grep/Task only -- like nw-acceptance-designer-reviewer).
@@ -1174,6 +1257,84 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 				"last_response": engine.Truncate(capturedOutput, 200),
 			},
 		}, nil
+	}
+	// === Printed-status-JSON sentinel recovery ===
+	// Sibling of the frontmatter_synth_sentinel arm for sentinel-mode agents
+	// (architect, crafter, merger, refactor, mutation, finalize, retrospective)
+	// that misread the status-contract prompt — they treat `status: {...} ->
+	// $KILROY_STAGE_STATUS_PATH` as "produces output" and PRINT the JSON to
+	// stdout instead of using the Write tool to create the file. Without this
+	// arm every such agent fails sentinel_missing, gets retried 3x with
+	// identical symptoms, and the deterministic_failure_cycle_breaker aborts
+	// the run.
+	//
+	// Strictly additive: only activates when
+	//   (1) no sentinel was written (FinalStatusSet=false), AND
+	//   (2) the FINAL non-whitespace line of the captured output is a valid
+	//       status JSON (per the same lenient schema as tryReadStageStatus).
+	// Anchoring on the FINAL line (not anywhere in the output) prevents a
+	// quoted prompt-template echo or in-progress narration from
+	// short-circuiting the race loop.
+	//
+	// On detection: persist the agent's JSON bytes to the primary sentinel
+	// path so post-run inspection of status.json is faithful to the agent's
+	// own commitment, then dispatch as if a real sentinel had been written.
+	if !wait.FinalStatusSet {
+		if synth := extractPrintedStatusJSON(capturedOutput); synth != nil {
+			if exec != nil {
+				contract := engine.BuildStageStatusContract(exec.WorktreeDir)
+				if contract.PrimaryPath != "" {
+					_ = os.MkdirAll(filepath.Dir(contract.PrimaryPath), 0o755)
+					_ = os.WriteFile(contract.PrimaryPath, []byte(synth.RawJSON), 0o644)
+				}
+			}
+			if strings.EqualFold(synth.Outcome.Status, "success") {
+				if exec != nil && exec.Engine != nil {
+					exec.Engine.AppendProgress(map[string]any{
+						"event":      "tmux_paste_success",
+						"subtype":    "printed_status_synth_sentinel",
+						"node_id":    node.ID,
+						"tool":       toolName,
+						"session":    sessionName,
+						"output_len": len(capturedOutput),
+					})
+				}
+				captureFrontmatterIfRequested(node, exec, filepath.Join(exec.LogsRoot, node.ID))
+				return runtime.Outcome{
+					Status: runtime.StatusSuccess,
+					Notes:  fmt.Sprintf("agent completed via tmux_paste (synthesized sentinel from printed status JSON, %s)", toolName),
+					ContextUpdates: map[string]any{
+						"last_stage":    node.ID,
+						"last_response": engine.Truncate(capturedOutput, 200),
+					},
+				}, nil
+			}
+			// Agent-reported fail via printed JSON. Same semantics as a
+			// sentinel-fail (NOT a mechanism failure — no tmux_paste_failure
+			// event). Honor the agent's payload fields verbatim.
+			failureReason := strings.TrimSpace(synth.Outcome.FailureReason)
+			if failureReason == "" {
+				failureReason = fmt.Sprintf("agent reported %s via printed status JSON without a failure_reason (tool %q)", strings.ToLower(synth.Outcome.Status), toolName)
+			}
+			failureClass := strings.TrimSpace(synth.Outcome.FailureClass)
+			if failureClass == "" {
+				failureClass = "deterministic"
+			}
+			failureSubtype := strings.TrimSpace(synth.Outcome.FailureSubtype)
+			meta := map[string]any{
+				"failure_class":   failureClass,
+				"failure_subtype": failureSubtype,
+			}
+			return runtime.Outcome{
+				Status:        runtime.StatusFail,
+				FailureReason: failureReason,
+				Meta:          meta,
+				ContextUpdates: map[string]any{
+					"failure_class": failureClass,
+					"last_stage":    node.ID,
+				},
+			}, nil
+		}
 	}
 	// Failure arms — classify per ADR-0004.
 	classification := classifyWaitResult(wait, overallTimeout, toolName)
