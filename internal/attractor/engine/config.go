@@ -43,6 +43,15 @@ type RuntimePolicyConfig struct {
 	StallTimeoutMS       *int `json:"stall_timeout_ms,omitempty" yaml:"stall_timeout_ms,omitempty"`
 	StallCheckIntervalMS *int `json:"stall_check_interval_ms,omitempty" yaml:"stall_check_interval_ms,omitempty"`
 	MaxLLMRetries        *int `json:"max_llm_retries,omitempty" yaml:"max_llm_retries,omitempty"`
+	// AgentHandlerTimeoutMS bounds the wall-clock budget for a single agent
+	// handler invocation — i.e. the overall_timeout passed to the tmux_paste
+	// race loop and to WaitForExit/WaitForIdle in the legacy arg-mode arm.
+	// Distinct from StallTimeoutMS (per-event ticking watchdog) and
+	// StageTimeoutMS (engine-level per-stage cap): operators tune this when a
+	// real LLM stage genuinely needs more wall-clock budget than the factory
+	// default. 0 disables the handler-level deadline (engine's other budgets
+	// still apply).
+	AgentHandlerTimeoutMS *int `json:"agent_handler_timeout_ms,omitempty" yaml:"agent_handler_timeout_ms,omitempty"`
 }
 
 type PromptProbeConfig struct {
@@ -280,6 +289,15 @@ func applyConfigDefaults(cfg *RunConfigFile) {
 		v := 6
 		cfg.RuntimePolicy.MaxLLMRetries = &v
 	}
+	// 90 minutes (acd-city-ffp) — gives real bead deliveries meaningful
+	// headroom above the previous hard-coded 30-minute factory default.
+	// Acceptance criteria: an acd sling dispatch picks this up automatically
+	// via yamlgen so every sling gets the longer ceiling without operator
+	// intervention.
+	if cfg.RuntimePolicy.AgentHandlerTimeoutMS == nil {
+		v := 5400000
+		cfg.RuntimePolicy.AgentHandlerTimeoutMS = &v
+	}
 
 	cfg.Preflight.PromptProbes.Transports = trimNonEmpty(cfg.Preflight.PromptProbes.Transports)
 	cfg.Inputs.Materialize.Include = trimNonEmpty(cfg.Inputs.Materialize.Include)
@@ -372,6 +390,9 @@ func validateConfig(cfg *RunConfigFile) error {
 	}
 	if cfg.RuntimePolicy.MaxLLMRetries != nil && *cfg.RuntimePolicy.MaxLLMRetries < 0 {
 		return fmt.Errorf("runtime_policy.max_llm_retries must be >= 0")
+	}
+	if cfg.RuntimePolicy.AgentHandlerTimeoutMS != nil && *cfg.RuntimePolicy.AgentHandlerTimeoutMS < 0 {
+		return fmt.Errorf("runtime_policy.agent_handler_timeout_ms must be >= 0")
 	}
 	if cfg.RuntimePolicy.StallTimeoutMS != nil && cfg.RuntimePolicy.StallCheckIntervalMS != nil {
 		if *cfg.RuntimePolicy.StallTimeoutMS > 0 && *cfg.RuntimePolicy.StallCheckIntervalMS == 0 {

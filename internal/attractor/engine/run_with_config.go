@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/danshapiro/kilroy/internal/attractor/model"
-	"github.com/danshapiro/kilroy/internal/attractor/runtime"
 	"github.com/danshapiro/kilroy/internal/attractor/modeldb"
+	"github.com/danshapiro/kilroy/internal/attractor/runtime"
 	"github.com/danshapiro/kilroy/internal/cxdb"
 )
 
@@ -210,7 +210,8 @@ func bootstrapRunWithConfig(ctx context.Context, dotSource []byte, cfg *RunConfi
 		StallCheckInterval: durationFromOptionalMSOrDisabled(
 			cfg.RuntimePolicy.StallCheckIntervalMS,
 		),
-		MaxLLMRetries: copyOptionalInt(cfg.RuntimePolicy.MaxLLMRetries),
+		MaxLLMRetries:       copyOptionalInt(cfg.RuntimePolicy.MaxLLMRetries),
+		AgentHandlerTimeout: durationFromOptionalMSOrDisabled(cfg.RuntimePolicy.AgentHandlerTimeoutMS),
 	}
 	// Allow select overrides.
 	if overrides.RunID != "" {

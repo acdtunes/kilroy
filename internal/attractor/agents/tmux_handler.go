@@ -393,22 +393,22 @@ func emitTmuxPasteFailure(exec *engine.Execution, subtype, nodeID, toolName, ses
 // so the tailer goroutine and its child watchers terminate. Returns nil
 // when no tailer is appropriate — three guard arms:
 //
-//   1. tmpl.StructuredOutput=false      — the tool does not emit a
-//                                         tail-able JSONL stream.
-//   2. exec.Engine.RunLog=nil           — nowhere to forward events.
-//   3. agentlog.LineParserForTool=nil   — no semantic conversion for
-//                                         this tool's wire shape; tailing
-//                                         would drop every line silently.
+//  1. tmpl.StructuredOutput=false      — the tool does not emit a
+//     tail-able JSONL stream.
+//  2. exec.Engine.RunLog=nil           — nowhere to forward events.
+//  3. agentlog.LineParserForTool=nil   — no semantic conversion for
+//     this tool's wire shape; tailing
+//     would drop every line silently.
 //
 // Tail-directory resolution ladder (matches the legacy arm's prior wiring):
 //
-//   1. tmpl.LogLocator.TailDir(workDir, stageDir) when LogLocator is set
-//      and returns a non-empty path without error. Claude Code, codex,
-//      and opencode each pin this to their on-disk conversation log
-//      directory.
-//   2. filepath.Dir(agentOutputPath) as the fallback. Preserves prior
-//      behavior for any tool that redirects stdout to
-//      <stageDir>/agent_output.jsonl without registering a LogLocator.
+//  1. tmpl.LogLocator.TailDir(workDir, stageDir) when LogLocator is set
+//     and returns a non-empty path without error. Claude Code, codex,
+//     and opencode each pin this to their on-disk conversation log
+//     directory.
+//  2. filepath.Dir(agentOutputPath) as the fallback. Preserves prior
+//     behavior for any tool that redirects stdout to
+//     <stageDir>/agent_output.jsonl without registering a LogLocator.
 //
 // Shared by Execute's legacy arg-mode arm and runTmuxPasteArm. Before
 // extraction, runTmuxPasteArm had no real-time tailer at all — claude
@@ -615,11 +615,15 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 	// branches tick the stall watchdog identically.
 	tailCancel := h.startRealtimeTailer(ctx, tmpl, exec, node, agentOutputPath, stageDir)
 
-	// Determine timeout.
-	timeout := h.Timeout
-	if timeout <= 0 {
-		timeout = 30 * time.Minute
+	// Determine timeout. runtime_policy.agent_handler_timeout_ms from the
+	// run.yaml (threaded through exec.Engine.Options.AgentHandlerTimeout)
+	// takes precedence over the handler's factory default, so an operator
+	// who configures a longer ceiling actually gets it (acd-city-ffp).
+	runOptionTimeout := time.Duration(0)
+	if exec != nil && exec.Engine != nil {
+		runOptionTimeout = exec.Engine.Options.AgentHandlerTimeout
 	}
+	timeout := resolveOverallTimeoutWithRunOption(runOptionTimeout, h.Timeout)
 
 	// Wait for completion.
 	var waitErr error
@@ -1035,7 +1039,14 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 	tailCancel := h.startRealtimeTailer(ctx, tmpl, exec, node, tailAgentOutputPath, stageDir)
 	// Race loop (waitForStatusFile) — see ADDENDUM-handler-race-loop.md.
 	// 5 mutually exclusive resolutions delegated to a dedicated helper.
-	overallTimeout := resolveOverallTimeout(h.Timeout)
+	// runtime_policy.agent_handler_timeout_ms from the run.yaml takes
+	// precedence over h.Timeout; both arms share the same precedence rule
+	// via resolveOverallTimeoutWithRunOption (acd-city-ffp).
+	runOptionTimeout := time.Duration(0)
+	if exec != nil && exec.Engine != nil {
+		runOptionTimeout = exec.Engine.Options.AgentHandlerTimeout
+	}
+	overallTimeout := resolveOverallTimeoutWithRunOption(runOptionTimeout, h.Timeout)
 	// Bead-id is the secondary completion signal per ADDENDUM condition 2.
 	// Pulled from exec.Engine.Options.Labels["bead"] when present; absent
 	// → secondary signal gracefully skipped.
@@ -1210,9 +1221,9 @@ type waitClassification struct {
 //
 // Precedence order:
 //  0. ctx cancelled             → engine_cancelled (Phase 4 fix #2 — new
-//                                 subtype, transient_infra; wins over all
-//                                 other arms because cancellation overrides
-//                                 any concurrent race-loop signal)
+//     subtype, transient_infra; wins over all
+//     other arms because cancellation overrides
+//     any concurrent race-loop signal)
 //  1. finalStatus invalid enum  → status_parse_error
 //  2. finalStatus parse error   → status_parse_error
 //  3. finalStatus agent fail    → honor agent payload (NOT a mechanism failure)
@@ -1611,6 +1622,30 @@ func resolveOverallTimeout(configured time.Duration) time.Duration {
 	return configured
 }
 
+// resolveOverallTimeoutWithRunOption returns the per-stage agent handler
+// deadline, with precedence:
+//
+//  1. runOption (> 0)   — runtime_policy.agent_handler_timeout_ms from
+//     the run.yaml; the operator's per-run knob.
+//  2. handlerDefault    — the factory-baked safety net from
+//     NewTmuxAgentHandler (30 minutes for the
+//     current Claude tmux_paste template).
+//  3. sentinelMaxWaitFallback — last-resort safety floor so a handler
+//     constructed directly (TmuxAgentHandler{}) with
+//     no configuration still has a finite deadline
+//     in the race loop.
+//
+// Pure function (no IO, no globals). Shared by Execute's legacy arg-mode
+// arm and runTmuxPasteArm so the precedence rules can't drift between
+// dispatch branches. Replaces the old resolveOverallTimeout call sites
+// that took only h.Timeout (acd-city-ffp).
+func resolveOverallTimeoutWithRunOption(runOption, handlerDefault time.Duration) time.Duration {
+	if runOption > 0 {
+		return runOption
+	}
+	return resolveOverallTimeout(handlerDefault)
+}
+
 // tryReadStageStatus attempts to read and parse the stage status sentinel
 // written by the agent. It checks $KILROY_STAGE_STATUS_PATH (primary) first
 // and falls back to $KILROY_STAGE_STATUS_FALLBACK_PATH only when the primary
@@ -1914,10 +1949,10 @@ func emitUIVersionMismatchIfDrifted(ctx context.Context, exec *engine.Execution,
 		// Probe-side failure — AC-24b: emit `tmux_paste_ui_version_unknown`
 		// (advisory only, does not block dispatch).
 		exec.Engine.AppendProgress(map[string]any{
-			"event":                "tmux_paste_ui_version_unknown",
-			"template_ui_version":  tmpl.UIVersion,
-			"probe_error":          err.Error(),
-			"tool":                 tmpl.Name,
+			"event":               "tmux_paste_ui_version_unknown",
+			"template_ui_version": tmpl.UIVersion,
+			"probe_error":         err.Error(),
+			"tool":                tmpl.Name,
 		})
 		return
 	}
@@ -1926,10 +1961,10 @@ func emitUIVersionMismatchIfDrifted(ctx context.Context, exec *engine.Execution,
 		// Probe returned no parseable version string — same fallback as
 		// probe-side failure (AC-24b / B-SIG-3).
 		exec.Engine.AppendProgress(map[string]any{
-			"event":                "tmux_paste_ui_version_unknown",
-			"template_ui_version":  tmpl.UIVersion,
-			"probe_error":          "empty version output",
-			"tool":                 tmpl.Name,
+			"event":               "tmux_paste_ui_version_unknown",
+			"template_ui_version": tmpl.UIVersion,
+			"probe_error":         "empty version output",
+			"tool":                tmpl.Name,
 		})
 		return
 	}

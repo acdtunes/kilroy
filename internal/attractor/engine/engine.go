@@ -67,6 +67,12 @@ type RunOptions struct {
 	StallTimeout       time.Duration
 	StallCheckInterval time.Duration
 
+	// Optional wall-clock budget for a single agent handler invocation.
+	// Sourced from runtime_policy.agent_handler_timeout_ms; consumed by the
+	// tmux agent handler's overall_timeout resolver (acd-city-ffp). 0 means
+	// "no run-config override; fall back to the handler's factory default".
+	AgentHandlerTimeout time.Duration
+
 	// Optional cap for LLM retries in agent routing.
 	// Pointer preserves explicit zero versus unset semantics from config.
 	MaxLLMRetries *int
@@ -164,6 +170,9 @@ func (o *RunOptions) applyDefaults() error {
 	}
 	if o.StallCheckInterval < 0 {
 		o.StallCheckInterval = 0
+	}
+	if o.AgentHandlerTimeout < 0 {
+		o.AgentHandlerTimeout = 0
 	}
 	if o.MaxLLMRetries == nil {
 		v := 6
