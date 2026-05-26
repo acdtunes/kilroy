@@ -89,3 +89,48 @@ func TestDiffNameOnly_NoChanges(t *testing.T) {
 		t.Errorf("DiffNameOnly with no changes = %v, want []", files)
 	}
 }
+
+// TestResolveRef pins ResolveRef's contract: given any git revision
+// expression (branch, tag, short SHA, "HEAD~1"), return the full 40-char
+// commit SHA. Sling's --base flag and kilroy's git.base_ref config funnel
+// through this so a non-HEAD base ref can drive the run's branch-from
+// point — without ResolveRef the engine could only ever start from
+// HEAD-of-workspace, which is what acd-city-89u replaces.
+func TestResolveRef(t *testing.T) {
+	dir := initTestRepo(t)
+
+	headSHA, err := HeadSHA(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		ref  string
+	}{
+		{"branch name resolves to HEAD", "main"},
+		{"HEAD resolves to HEAD", "HEAD"},
+		{"full SHA round-trips", headSHA},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ResolveRef(dir, tc.ref)
+			if err != nil {
+				t.Fatalf("ResolveRef(%q): %v", tc.ref, err)
+			}
+			if got != headSHA {
+				t.Errorf("ResolveRef(%q) = %q, want %q", tc.ref, got, headSHA)
+			}
+		})
+	}
+}
+
+// TestResolveRef_UnknownRefErrors guards against silently treating a
+// typo as HEAD: a bad ref must surface as an error so the operator sees
+// the misconfiguration instead of running against the wrong base.
+func TestResolveRef_UnknownRefErrors(t *testing.T) {
+	dir := initTestRepo(t)
+	if _, err := ResolveRef(dir, "nonexistent-ref-xyz"); err == nil {
+		t.Fatal("ResolveRef on unknown ref returned nil err; want failure")
+	}
+}

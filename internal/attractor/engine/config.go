@@ -128,6 +128,12 @@ type RunConfigFile struct {
 		CommitPerNode          bool     `json:"commit_per_node" yaml:"commit_per_node"`
 		PushRemote             string   `json:"push_remote,omitempty" yaml:"push_remote,omitempty"`
 		CheckpointExcludeGlobs []string `json:"checkpoint_exclude_globs,omitempty" yaml:"checkpoint_exclude_globs,omitempty"`
+		// BaseRef is an optional git revision expression (branch, tag, SHA)
+		// that the run branch is created at. When empty, the engine starts
+		// from the workspace HEAD (legacy behavior). The --base CLI flag and
+		// sling's run.yaml emit funnel through this field so a dispatch can
+		// pin both endpoints (branch-from at start; merge-to at the join).
+		BaseRef string `json:"base_ref,omitempty" yaml:"base_ref,omitempty"`
 	} `json:"git" yaml:"git"`
 
 	ArtifactPolicy ArtifactPolicyConfig `json:"artifact_policy,omitempty" yaml:"artifact_policy,omitempty"`

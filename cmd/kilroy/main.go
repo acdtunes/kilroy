@@ -235,6 +235,7 @@ func attractorRun(args []string) {
 	var tmuxSocket string
 	var skipPreflight bool
 	var packagePath string
+	var baseRef string
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -333,6 +334,13 @@ func attractorRun(args []string) {
 				os.Exit(1)
 			}
 			packagePath = args[i]
+		case "--base":
+			i++
+			if i >= len(args) {
+				fmt.Fprintln(os.Stderr, "--base requires a git ref (branch, tag, SHA)")
+				os.Exit(1)
+			}
+			baseRef = args[i]
 		default:
 			fmt.Fprintf(os.Stderr, "unknown arg: %s\n", args[i])
 			os.Exit(1)
@@ -548,6 +556,9 @@ func attractorRun(args []string) {
 				packagePath = abs
 			}
 			childArgs = append(childArgs, "--package", packagePath)
+		}
+		if baseRef != "" {
+			childArgs = append(childArgs, "--base", baseRef)
 		}
 		if useTmux {
 			childArgs = append(childArgs, "--tmux")

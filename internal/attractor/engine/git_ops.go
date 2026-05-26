@@ -23,6 +23,13 @@ type GitOps interface {
 	// HeadSHA returns the current HEAD commit identifier for a directory.
 	HeadSHA(dir string) (string, error)
 
+	// ResolveRef resolves a git revision expression (branch, tag, SHA, etc.)
+	// to its full commit SHA. Used by the engine to honor RunOptions.BaseRef
+	// so a run can start from a non-HEAD ref. Returns an error when ref does
+	// not resolve to a commit — kilroy must fail loud rather than silently
+	// fall back to HEAD on a typo.
+	ResolveRef(dir, ref string) (string, error)
+
 	// SetupRunWorkspace creates a branch and worktree for the run.
 	// repoPath is the source repository, worktreeDir is the target path,
 	// runBranch is the branch name to create, baseSHA is the starting commit.

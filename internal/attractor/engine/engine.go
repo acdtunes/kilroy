@@ -40,6 +40,14 @@ type RunOptions struct {
 	// Git branch prefix defaults to "attractor/run".
 	RunBranchPrefix string
 
+	// BaseRef is an optional git revision expression (branch, tag, SHA,
+	// "HEAD~1", etc.) that the run's branch is created at. When empty, the
+	// engine falls back to the workspace HEAD (legacy behavior). Resolved
+	// to a full SHA via GitOps.ResolveRef before the run branch / worktree
+	// is materialized. Sling threads its --base flag through this so a
+	// dispatch can target a non-HEAD base ref.
+	BaseRef string
+
 	// If true (default), refuse to start when repo has uncommitted changes.
 	RequireClean bool
 
@@ -303,6 +311,18 @@ type Engine struct {
 	lastResolvedThreadKey string      // thread key when fidelity=full (best-effort)
 }
 
+// resolveBaseSHA returns the commit SHA the run branch should be created
+// at. When Options.BaseRef is set, the value is resolved via GitOps so
+// branches, tags, short SHAs, etc. all work; otherwise the workspace HEAD
+// is used (legacy behavior). A typo'd BaseRef surfaces as an error rather
+// than silently falling back to HEAD.
+func (e *Engine) resolveBaseSHA() (string, error) {
+	if ref := strings.TrimSpace(e.Options.BaseRef); ref != "" {
+		return e.GitOps.ResolveRef(e.Options.RepoPath, ref)
+	}
+	return e.GitOps.HeadSHA(e.Options.RepoPath)
+}
+
 // LastResolvedFidelity returns the most recently resolved LLM fidelity mode.
 // Exported for use by agent handler implementations in external packages.
 func (e *Engine) LastResolvedFidelity() string {
@@ -505,7 +525,7 @@ func (e *Engine) run(ctx context.Context) (res *Result, err error) {
 		if err := e.GitOps.ValidateRepo(e.Options.RepoPath, e.Options.RequireClean); err != nil {
 			return nil, err
 		}
-		baseSHA, err := e.GitOps.HeadSHA(e.Options.RepoPath)
+		baseSHA, err := e.resolveBaseSHA()
 		if err != nil {
 			return nil, err
 		}

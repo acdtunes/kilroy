@@ -205,6 +205,7 @@ func bootstrapRunWithConfig(ctx context.Context, dotSource []byte, cfg *RunConfi
 	opts := RunOptions{
 		RepoPath:        cfg.Repo.Path,
 		RunBranchPrefix: cfg.Git.RunBranchPrefix,
+		BaseRef:         strings.TrimSpace(cfg.Git.BaseRef),
 		StageTimeout:    durationFromOptionalMSOrDisabled(cfg.RuntimePolicy.StageTimeoutMS),
 		StallTimeout:    durationFromOptionalMSOrDisabled(cfg.RuntimePolicy.StallTimeoutMS),
 		StallCheckInterval: durationFromOptionalMSOrDisabled(
@@ -225,6 +226,9 @@ func bootstrapRunWithConfig(ctx context.Context, dotSource []byte, cfg *RunConfi
 	}
 	if overrides.RunBranchPrefix != "" {
 		opts.RunBranchPrefix = overrides.RunBranchPrefix
+	}
+	if strings.TrimSpace(overrides.BaseRef) != "" {
+		opts.BaseRef = strings.TrimSpace(overrides.BaseRef)
 	}
 	opts.AllowTestShim = overrides.AllowTestShim
 	opts.SkipPreflight = overrides.SkipPreflight
@@ -279,8 +283,14 @@ func bootstrapRunWithConfig(ctx context.Context, dotSource []byte, cfg *RunConfi
 		}
 		// Verify the repo has at least one commit (HeadSHA fails on empty repos).
 		// eng.run() needs this later for branch creation; catching it here avoids
-		// wasting minutes on provider probes and CXDB startup first.
-		if _, err := opts.GitOps.HeadSHA(opts.RepoPath); err != nil {
+		// wasting minutes on provider probes and CXDB startup first. When BaseRef
+		// is set, resolve through it instead so a typo'd ref fails up front (and
+		// the early check covers the same code path eng.run() will take).
+		if ref := strings.TrimSpace(opts.BaseRef); ref != "" {
+			if _, err := opts.GitOps.ResolveRef(opts.RepoPath, ref); err != nil {
+				return nil, fmt.Errorf("git.base_ref %q is unresolvable: %w", ref, err)
+			}
+		} else if _, err := opts.GitOps.HeadSHA(opts.RepoPath); err != nil {
 			return nil, fmt.Errorf("repo has no commits or HEAD is unresolvable: %w", err)
 		}
 	}

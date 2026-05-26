@@ -60,6 +60,19 @@ func HeadSHA(dir string) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
+// ResolveRef resolves any git revision expression (branch, tag, short
+// SHA, "HEAD~1", etc.) to its full 40-character commit SHA. Used by the
+// engine to honor git.base_ref / RunOptions.BaseRef so a run can start
+// from a non-HEAD ref. --verify ensures a typo'd ref fails loudly
+// instead of silently falling back to HEAD.
+func ResolveRef(dir, ref string) (string, error) {
+	out, _, err := runGit(dir, "rev-parse", "--verify", ref+"^{commit}")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
 func StatusPorcelain(dir string) (string, error) {
 	out, _, err := runGit(dir, "status", "--porcelain")
 	if err != nil {
