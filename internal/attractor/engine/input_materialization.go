@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
+	"github.com/danshapiro/kilroy/internal/attractor/gitutil"
 	"github.com/danshapiro/kilroy/internal/attractor/runtime"
 )
 
@@ -744,15 +745,26 @@ func isVCSMetaPath(path string) bool {
 	return false
 }
 
+// isLikelyArtifactInputPath reports whether path's segments name a
+// build-artifact / VCS-metadata / kilroy-internal directory whose contents
+// must not be scanned for input references. The build-artifact segment set
+// is shared with gitutil.CopyIgnoredFiles' copy-skip list via
+// gitutil.ArtifactDirectorySegments (single source of truth); the additional
+// VCS-meta and kilroy-internal segments below stay local because they are
+// not relevant to gitignored-file copying (VCS meta is git's own concern;
+// logs/worktree/managed are kilroy run-scope concepts).
 func isLikelyArtifactInputPath(path string) bool {
 	normalized := strings.ToLower(strings.ReplaceAll(filepath.Clean(path), "\\", "/"))
 	if normalized == "" {
 		return false
 	}
+	if gitutil.PathHasArtifactSegment(normalized) {
+		return true
+	}
 	segments := strings.Split(normalized, "/")
 	for _, seg := range segments {
 		switch seg {
-		case ".git", ".jj", "logs", "benchmarks", "worktree", ".worktrees", "node_modules", ".pnpm-store", ".venv", "venv", "__pycache__", ".pytest_cache", "dist-info", "managed", ".cargo-target":
+		case ".git", ".jj", "logs", "benchmarks", "worktree", ".worktrees", "managed":
 			return true
 		}
 	}
