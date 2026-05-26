@@ -1191,61 +1191,6 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 	}, nil
 }
 
-// startAgentLogTailer spawns the JSONL tail-and-tick goroutine that feeds
-// RunLog (observability) and TickStallWatchdog (liveness) during a CLI
-// agent's run. Shared by the legacy arg-mode arm (where the agent is
-// launched via tmux respawn-pane + stdout redirect) and the tmux_paste
-// arm (where the agent runs as a TUI writing into a tool-managed log
-// directory). Returns nil when any of the gating conditions is unmet:
-//
-//   - tmpl.StructuredOutput == false (no JSONL to tail)
-//   - exec.Engine == nil or exec.Engine.RunLog == nil (no sink to write to)
-//   - LineParserForTool(tmpl.Name) == nil (tool's parser not registered)
-//
-// On success returns a context.CancelFunc the caller MUST invoke to drain
-// the tailer. TailDir resolution prefers tmpl.LogLocator.TailDir when set
-// (claude → ~/.claude/projects/<encoded-workdir>/); otherwise falls back
-// to the directory holding agentOutputPath when that path is non-empty,
-// otherwise to the supplied stageDir. agentOutputPath is "" for the
-// tmux_paste arm — the TUI does not write into stageDir.
-//
-// CRITICAL: this helper is the ONLY mechanism by which a long-running
-// agent ticks the engine's stall watchdog. Removing the call from any
-// dispatch arm is equivalent to caps-locking the run at the 10-minute
-// stall threshold for that arm's agents. See acd-city-dob.
-func startAgentLogTailer(ctx context.Context, exec *engine.Execution, node *model.Node, tmpl *templates.Template, stageDir, agentOutputPath string) context.CancelFunc {
-	if tmpl == nil || !tmpl.StructuredOutput {
-		return nil
-	}
-	if exec == nil || exec.Engine == nil || exec.Engine.RunLog == nil {
-		return nil
-	}
-	lineParser := agentlog.LineParserForTool(tmpl.Name)
-	if lineParser == nil {
-		return nil
-	}
-	tailDir := stageDir
-	if agentOutputPath != "" {
-		tailDir = filepath.Dir(agentOutputPath)
-	}
-	if tmpl.LogLocator != nil {
-		if resolved, err := tmpl.LogLocator.TailDir(exec.WorktreeDir, stageDir); err == nil && resolved != "" {
-			tailDir = resolved
-		}
-	}
-	if tailDir == "" {
-		return nil
-	}
-	tailCtx, cancel := context.WithCancel(ctx)
-	nodeID := node.ID
-	engineRef := exec.Engine
-	go agentlog.TailJSONLDirectory(tailCtx, tailDir, lineParser, func(ev agentlog.AgentEvent) {
-		engineRef.RunLog.Info("agent", nodeID, ev.Type, ev.Message, ev.Data)
-		engineRef.TickStallWatchdog()
-	}, agentlog.TailConfig{PollInterval: 500 * time.Millisecond})
-	return cancel
-}
-
 // waitClassification carries the ADR-0004 failure-row mapping for a
 // waitForStatusFile outcome that did not land in a success arm.
 type waitClassification struct {
