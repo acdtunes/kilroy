@@ -144,6 +144,14 @@ type RunOptions struct {
 
 	// CLI arguments used to launch this run. Captured from os.Args.
 	Invocation []string
+
+	// BaseSHA, when non-empty, overrides the default base commit kilroy
+	// forks the run branch off. The default behavior (BaseSHA == "")
+	// reads HEAD of RepoPath. Callers like `acd sling --base-branch
+	// <name>` resolve <name> upstream and hand the SHA in via this field
+	// so kilroy's GitHook.SetupRunWorkspace builds the worktree from a
+	// non-HEAD commit (bd acd-city-77o.3.11).
+	BaseSHA string
 }
 
 func (o *RunOptions) applyDefaults() error {
@@ -525,11 +533,27 @@ func (e *Engine) run(ctx context.Context) (res *Result, err error) {
 		if err := e.GitOps.ValidateRepo(e.Options.RepoPath, e.Options.RequireClean); err != nil {
 			return nil, err
 		}
-		baseSHA, err := e.resolveBaseSHA()
-		if err != nil {
-			return nil, err
+		// Base SHA resolution layered across two adjacent mechanisms; both
+		// arms ultimately set e.baseSHA which SetupRunWorkspace then forks
+		// the run branch off:
+		//   1. BaseSHA wins when set (acd-city-77o.3.11 `acd sling
+		//      --base-branch <name>` resolved <name> in acd-go and handed
+		//      the SHA in via RunOptions.BaseSHA).
+		//   2. Else resolveBaseSHA honors BaseRef via GitOps.ResolveRef so
+		//      branches / tags / short SHAs all work (acd-city-89u
+		//      `--base <ref>`); when BaseRef is also empty it falls back
+		//      to GitOps.HeadSHA — the day-1 behavior.
+		// cmd/kilroy and acd-go cmd_sling.go both refuse to set both at
+		// once, so this layering is well-defined.
+		if e.Options.BaseSHA != "" {
+			e.baseSHA = e.Options.BaseSHA
+		} else {
+			resolved, err := e.resolveBaseSHA()
+			if err != nil {
+				return nil, err
+			}
+			e.baseSHA = resolved
 		}
-		e.baseSHA = baseSHA
 	}
 
 	if err := os.MkdirAll(e.LogsRoot, 0o755); err != nil {
