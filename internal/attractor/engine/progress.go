@@ -115,6 +115,15 @@ func (e *Engine) lastProgressTime() time.Time {
 	return e.lastProgressAt
 }
 
+// LastProgressTime exposes the stall-watchdog's reference timestamp for
+// observers (test harnesses, diagnostic tooling) that need to verify whether
+// out-of-band tickers — most notably the agent-log tail goroutine spawned
+// by the tmux handler — are actually resetting the timer during long agent
+// windows. Zero value when no progress has been recorded.
+func (e *Engine) LastProgressTime() time.Time {
+	return e.lastProgressTime()
+}
+
 func copyMap(in map[string]any) map[string]any {
 	if in == nil {
 		return nil

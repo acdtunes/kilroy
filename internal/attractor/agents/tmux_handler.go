@@ -609,7 +609,6 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 		h.handleStartupDialog(session.Name, dialog, tmpl.StartupTimeout)
 	}
 
-	// Start real-time log tailer if structured output is enabled.
 	// Emits agent events to RunLog as they appear, rather than waiting
 	// for completion. Works for any CLI tool that writes JSONL. Shared
 	// with the tmux_paste arm via startRealtimeTailer so both dispatch
@@ -796,6 +795,35 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 			},
 		}, nil
 	}
+	// Start the agent-log tail goroutine BEFORE readiness probing or
+	// prompt delivery. The Claude TUI begins writing JSONL into its
+	// projects directory immediately after launch (system init events,
+	// auth handshake) — those early lines must already be flowing into
+	// the watchdog so the long agent window that follows does not
+	// stall. The deferred cancel below covers every return path of this
+	// function — readiness timeout, pane-death, REPL probe failure,
+	// send-paste failure, race-loop terminal arms, success completion.
+	//
+	// CRITICAL (acd-city-dob): without this call, agent_tool="claude"
+	// nodes (which default to PromptMode="tmux_paste") never tick the
+	// stall watchdog during their 10+ minute exploration windows; the
+	// engine cancels the run at lastProgressAt+600s. The legacy arg-mode
+	// arm wired this in 2025 but the wiring was orphaned when claude
+	// switched to tmux_paste-by-default (templates/claude.go:64).
+	var tmuxPasteStageDir string
+	if exec != nil && exec.LogsRoot != "" {
+		tmuxPasteStageDir = filepath.Join(exec.LogsRoot, node.ID)
+	}
+	tailCancel := startAgentLogTailer(ctx, exec, node, tmpl, tmuxPasteStageDir, "")
+	defer func() {
+		if tailCancel != nil {
+			// Brief grace so the tailer drains any final JSONL lines
+			// produced just before the agent exits — mirrors the legacy
+			// arm's tailDrainGrace handling.
+			time.Sleep(tailDrainGrace)
+			tailCancel()
+		}
+	}()
 	// CreateSession succeeded — run the R2 readiness probe (ADR-0005).
 	// PRIMARY signal: PromptPrefix appears within StartupTimeout.
 	// SECONDARY signal (fallback): pane content stable for
@@ -1190,6 +1218,61 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 			"last_stage":    node.ID,
 		},
 	}, nil
+}
+
+// startAgentLogTailer spawns the JSONL tail-and-tick goroutine that feeds
+// RunLog (observability) and TickStallWatchdog (liveness) during a CLI
+// agent's run. Shared by the legacy arg-mode arm (where the agent is
+// launched via tmux respawn-pane + stdout redirect) and the tmux_paste
+// arm (where the agent runs as a TUI writing into a tool-managed log
+// directory). Returns nil when any of the gating conditions is unmet:
+//
+//   - tmpl.StructuredOutput == false (no JSONL to tail)
+//   - exec.Engine == nil or exec.Engine.RunLog == nil (no sink to write to)
+//   - LineParserForTool(tmpl.Name) == nil (tool's parser not registered)
+//
+// On success returns a context.CancelFunc the caller MUST invoke to drain
+// the tailer. TailDir resolution prefers tmpl.LogLocator.TailDir when set
+// (claude → ~/.claude/projects/<encoded-workdir>/); otherwise falls back
+// to the directory holding agentOutputPath when that path is non-empty,
+// otherwise to the supplied stageDir. agentOutputPath is "" for the
+// tmux_paste arm — the TUI does not write into stageDir.
+//
+// CRITICAL: this helper is the ONLY mechanism by which a long-running
+// agent ticks the engine's stall watchdog. Removing the call from any
+// dispatch arm is equivalent to caps-locking the run at the 10-minute
+// stall threshold for that arm's agents. See acd-city-dob.
+func startAgentLogTailer(ctx context.Context, exec *engine.Execution, node *model.Node, tmpl *templates.Template, stageDir, agentOutputPath string) context.CancelFunc {
+	if tmpl == nil || !tmpl.StructuredOutput {
+		return nil
+	}
+	if exec == nil || exec.Engine == nil || exec.Engine.RunLog == nil {
+		return nil
+	}
+	lineParser := agentlog.LineParserForTool(tmpl.Name)
+	if lineParser == nil {
+		return nil
+	}
+	tailDir := stageDir
+	if agentOutputPath != "" {
+		tailDir = filepath.Dir(agentOutputPath)
+	}
+	if tmpl.LogLocator != nil {
+		if resolved, err := tmpl.LogLocator.TailDir(exec.WorktreeDir, stageDir); err == nil && resolved != "" {
+			tailDir = resolved
+		}
+	}
+	if tailDir == "" {
+		return nil
+	}
+	tailCtx, cancel := context.WithCancel(ctx)
+	nodeID := node.ID
+	engineRef := exec.Engine
+	go agentlog.TailJSONLDirectory(tailCtx, tailDir, lineParser, func(ev agentlog.AgentEvent) {
+		engineRef.RunLog.Info("agent", nodeID, ev.Type, ev.Message, ev.Data)
+		engineRef.TickStallWatchdog()
+	}, agentlog.TailConfig{PollInterval: 500 * time.Millisecond})
+	return cancel
 }
 
 // waitClassification carries the ADR-0004 failure-row mapping for a
