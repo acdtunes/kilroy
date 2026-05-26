@@ -136,6 +136,14 @@ type RunOptions struct {
 
 	// CLI arguments used to launch this run. Captured from os.Args.
 	Invocation []string
+
+	// BaseSHA, when non-empty, overrides the default base commit kilroy
+	// forks the run branch off. The default behavior (BaseSHA == "")
+	// reads HEAD of RepoPath. Callers like `acd sling --base-branch
+	// <name>` resolve <name> upstream and hand the SHA in via this field
+	// so kilroy's GitHook.SetupRunWorkspace builds the worktree from a
+	// non-HEAD commit (bd acd-city-77o.3.11).
+	BaseSHA string
 }
 
 func (o *RunOptions) applyDefaults() error {
@@ -505,11 +513,20 @@ func (e *Engine) run(ctx context.Context) (res *Result, err error) {
 		if err := e.GitOps.ValidateRepo(e.Options.RepoPath, e.Options.RequireClean); err != nil {
 			return nil, err
 		}
-		baseSHA, err := e.GitOps.HeadSHA(e.Options.RepoPath)
-		if err != nil {
-			return nil, err
+		// An operator-supplied BaseSHA overrides the default HEAD-derived
+		// base so callers like `acd sling --base-branch <name>` can fork
+		// the run branch off a non-HEAD commit. The empty-string default
+		// preserves day-1 behavior — HeadSHA(repoPath) is what kilroy has
+		// always done.
+		if e.Options.BaseSHA != "" {
+			e.baseSHA = e.Options.BaseSHA
+		} else {
+			baseSHA, err := e.GitOps.HeadSHA(e.Options.RepoPath)
+			if err != nil {
+				return nil, err
+			}
+			e.baseSHA = baseSHA
 		}
-		e.baseSHA = baseSHA
 	}
 
 	if err := os.MkdirAll(e.LogsRoot, 0o755); err != nil {

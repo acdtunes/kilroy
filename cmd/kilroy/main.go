@@ -165,7 +165,7 @@ func graphDeclaredInputs(dotSource []byte) bool {
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  kilroy --version")
-	fmt.Fprintln(os.Stderr, "  kilroy [--env-file <path>] attractor run (--graph <file.dot> | --package <dir>) [--tmux] [--tmux-socket <name>] [--detach] [--validate|--preflight|--test-run] [--skip-preflight] [--allow-test-shim] [--confirm-stale-build] [--no-cxdb] [--force-model <provider=model>] [--config <run.yaml>] [--run-id <id>] [--logs-root <dir>] [--input <path|json>] [--prompt-file <file>] [--workspace <dir>] [--label KEY=VALUE ...]")
+	fmt.Fprintln(os.Stderr, "  kilroy [--env-file <path>] attractor run (--graph <file.dot> | --package <dir>) [--tmux] [--tmux-socket <name>] [--detach] [--validate|--preflight|--test-run] [--skip-preflight] [--allow-test-shim] [--confirm-stale-build] [--no-cxdb] [--force-model <provider=model>] [--config <run.yaml>] [--run-id <id>] [--logs-root <dir>] [--input <path|json>] [--prompt-file <file>] [--workspace <dir>] [--base-sha <sha>] [--label KEY=VALUE ...]")
 	fmt.Fprintln(os.Stderr, "  kilroy attractor resume --logs-root <dir>")
 	fmt.Fprintln(os.Stderr, "  kilroy attractor resume --cxdb <http_base_url> --context-id <id>")
 	fmt.Fprintln(os.Stderr, "  kilroy attractor resume --run-branch <attractor/run/...> [--repo <path>]")
@@ -235,6 +235,7 @@ func attractorRun(args []string) {
 	var tmuxSocket string
 	var skipPreflight bool
 	var packagePath string
+	var baseSHA string
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
@@ -333,6 +334,13 @@ func attractorRun(args []string) {
 				os.Exit(1)
 			}
 			packagePath = args[i]
+		case "--base-sha":
+			i++
+			if i >= len(args) {
+				fmt.Fprintln(os.Stderr, "--base-sha requires a commit SHA")
+				os.Exit(1)
+			}
+			baseSHA = args[i]
 		default:
 			fmt.Fprintf(os.Stderr, "unknown arg: %s\n", args[i])
 			os.Exit(1)
@@ -561,6 +569,9 @@ func attractorRun(args []string) {
 		for _, spec := range labelSpecs {
 			childArgs = append(childArgs, "--label", spec)
 		}
+		if baseSHA != "" {
+			childArgs = append(childArgs, "--base-sha", baseSHA)
+		}
 		childArgs = append(childArgs, skipCLIHeadlessWarningFlag)
 		for _, spec := range canonicalForceSpecs {
 			childArgs = append(childArgs, "--force-model", spec)
@@ -611,6 +622,7 @@ func attractorRun(args []string) {
 			ForceModels:   forceModels,
 			Registry:      newLayeredRegistry(useTmux, tmuxSocket),
 			GitOps:        gitOps,
+			BaseSHA:       baseSHA,
 			OnCXDBStartup: func(info *engine.CXDBStartupInfo) {
 				if info == nil {
 					return
@@ -676,6 +688,7 @@ func attractorRun(args []string) {
 		Labels:        labels,
 		GitOps:        gitOps,
 		Invocation:    os.Args,
+		BaseSHA:       baseSHA,
 		PackageDir:    func() string { if pkg != nil { return pkg.Dir }; return "" }(),
 		OnCXDBStartup: func(info *engine.CXDBStartupInfo) {
 			if info == nil {
