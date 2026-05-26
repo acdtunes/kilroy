@@ -194,6 +194,72 @@ func TestBuildCodexIsolatedEnv_PreservesToolchainPaths(t *testing.T) {
 	}
 }
 
+// TestBuildStageRuntimeEnv_InjectsBaseRefWhenSet certifies the
+// KILROY_BASE_REF env var is injected into the stage runtime environment
+// when RunOptions.BaseRef is set on the engine (the `--base <ref>` /
+// `git.base_ref:` value the operator chose). The merge specialist's prompt
+// (acd-go/internal/sling/prompt.go::composeMergePrompt) consults this env
+// var to determine which ref to land the run branch into; without the
+// injection the prompt's "$KILROY_BASE_REF" reference is dead.
+//
+// Driving port: BuildStageRuntimeEnv (the contract that BuildStageRuntimeEnv
+// returns the per-stage environment). Observable outcome: the
+// returned map carries KILROY_BASE_REF=<configured> when BaseRef is set
+// and omits the key entirely when it is empty.
+func TestBuildStageRuntimeEnv_InjectsBaseRefWhenSet(t *testing.T) {
+	cases := []struct {
+		name    string
+		baseRef string
+		want    string
+		present bool
+	}{
+		{name: "BaseRef set", baseRef: "feature/foo", want: "feature/foo", present: true},
+		{name: "BaseRef set to sha", baseRef: "deadbeef01234567", want: "deadbeef01234567", present: true},
+		{name: "BaseRef unset", baseRef: "", present: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			execCtx := &Execution{
+				WorktreeDir: t.TempDir(),
+				LogsRoot:    t.TempDir(),
+				Engine: &Engine{
+					Options: RunOptions{
+						RunID:   "run-base-ref",
+						BaseRef: tc.baseRef,
+					},
+				},
+			}
+			env := BuildStageRuntimeEnv(execCtx, "node-merge")
+			got, ok := env["KILROY_BASE_REF"]
+			if tc.present {
+				if !ok {
+					t.Fatalf("KILROY_BASE_REF missing from stage env; want %q (the configured base ref)", tc.want)
+				}
+				if got != tc.want {
+					t.Errorf("KILROY_BASE_REF = %q, want %q", got, tc.want)
+				}
+				return
+			}
+			if ok {
+				t.Errorf("KILROY_BASE_REF = %q, want absent when BaseRef is empty", got)
+			}
+		})
+	}
+}
+
+// TestBuildBaseNodeEnv_StripsKilroyBaseRefFromInheritedEnv certifies the
+// outer-process KILROY_BASE_REF (from a parent attractor run) is scrubbed
+// from the per-stage base environment so a nested run does not silently
+// inherit its parent's base ref. The configured RunOptions.BaseRef is the
+// single source of truth; inheritance from os.Environ() must NOT win.
+func TestBuildBaseNodeEnv_StripsKilroyBaseRefFromInheritedEnv(t *testing.T) {
+	t.Setenv("KILROY_BASE_REF", "parent-run-base-ref")
+	env := buildBaseNodeEnv(ResolvedArtifactPolicy{})
+	if envHasKey(env, "KILROY_BASE_REF") {
+		t.Fatal("KILROY_BASE_REF should be stripped from base env; a nested run must not inherit its parent's base ref")
+	}
+}
+
 func TestBuildCodexIsolatedEnvWithName_RetryPreservesToolchainPaths(t *testing.T) {
 	home := t.TempDir()
 	cargoHome := filepath.Join(home, ".cargo")

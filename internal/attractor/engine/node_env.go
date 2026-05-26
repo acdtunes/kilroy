@@ -16,6 +16,11 @@ const (
 	dataDirEnvKey            = "KILROY_DATA_DIR"
 	predecessorNodeEnvKey    = "KILROY_PREDECESSOR_NODE"
 	predecessorOutcomeEnvKey = "KILROY_PREDECESSOR_OUTCOME"
+	// baseRefEnvKey surfaces RunOptions.BaseRef (the configured
+	// `--base <ref>` / `git.base_ref:` value) to every node in the run.
+	// Consumed by the sling merge specialist's prompt to determine which
+	// ref to land the run branch into.
+	baseRefEnvKey = "KILROY_BASE_REF"
 )
 
 var baseNodeEnvStripKeys = []string{
@@ -31,6 +36,7 @@ var baseNodeEnvStripKeys = []string{
 	dataDirEnvKey,
 	predecessorNodeEnvKey,
 	predecessorOutcomeEnvKey,
+	baseRefEnvKey,
 }
 
 // buildBaseNodeEnv constructs the base environment for any node execution.
@@ -77,6 +83,9 @@ func BuildStageRuntimeEnv(execCtx *Execution, nodeID string) map[string]string {
 	if execCtx.Engine != nil {
 		if runID := strings.TrimSpace(execCtx.Engine.Options.RunID); runID != "" {
 			out[runIDEnvKey] = runID
+		}
+		if baseRef := strings.TrimSpace(execCtx.Engine.Options.BaseRef); baseRef != "" {
+			out[baseRefEnvKey] = baseRef
 		}
 	}
 	if id := strings.TrimSpace(nodeID); id != "" {
