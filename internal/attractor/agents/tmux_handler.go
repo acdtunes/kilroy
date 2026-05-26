@@ -795,35 +795,6 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 			},
 		}, nil
 	}
-	// Start the agent-log tail goroutine BEFORE readiness probing or
-	// prompt delivery. The Claude TUI begins writing JSONL into its
-	// projects directory immediately after launch (system init events,
-	// auth handshake) — those early lines must already be flowing into
-	// the watchdog so the long agent window that follows does not
-	// stall. The deferred cancel below covers every return path of this
-	// function — readiness timeout, pane-death, REPL probe failure,
-	// send-paste failure, race-loop terminal arms, success completion.
-	//
-	// CRITICAL (acd-city-dob): without this call, agent_tool="claude"
-	// nodes (which default to PromptMode="tmux_paste") never tick the
-	// stall watchdog during their 10+ minute exploration windows; the
-	// engine cancels the run at lastProgressAt+600s. The legacy arg-mode
-	// arm wired this in 2025 but the wiring was orphaned when claude
-	// switched to tmux_paste-by-default (templates/claude.go:64).
-	var tmuxPasteStageDir string
-	if exec != nil && exec.LogsRoot != "" {
-		tmuxPasteStageDir = filepath.Join(exec.LogsRoot, node.ID)
-	}
-	tailCancel := startAgentLogTailer(ctx, exec, node, tmpl, tmuxPasteStageDir, "")
-	defer func() {
-		if tailCancel != nil {
-			// Brief grace so the tailer drains any final JSONL lines
-			// produced just before the agent exits — mirrors the legacy
-			// arm's tailDrainGrace handling.
-			time.Sleep(tailDrainGrace)
-			tailCancel()
-		}
-	}()
 	// CreateSession succeeded — run the R2 readiness probe (ADR-0005).
 	// PRIMARY signal: PromptPrefix appears within StartupTimeout.
 	// SECONDARY signal (fallback): pane content stable for
