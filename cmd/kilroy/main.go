@@ -784,10 +784,49 @@ func loadOrBuildConfig(configPath string, gitOps engine.GitOps, repoPath string)
 		for _, dp := range detected {
 			fmt.Fprintf(os.Stderr, "auto-detected provider %s (backend=%s)\n", dp.Key, dp.Backend)
 		}
-	} else {
-		fmt.Fprintln(os.Stderr, "no providers auto-detected from environment (set API key env vars for your LLM providers)")
+	}
+	if msg, emit := providerDetectionMessage(cfg, detected); emit {
+		fmt.Fprintln(os.Stderr, msg)
 	}
 	return cfg, nil
+}
+
+// providerDetectionMessage decides whether to emit the "no providers
+// auto-detected from environment" warning, and with what wording. Suppresses
+// the warning entirely when every configured provider uses backend=cli
+// (Max-plan / OAuth users with no API keys in env). For mixed configs (some
+// cli, some api) the wording names the api-backed providers so the operator
+// knows which ones are still missing env credentials.
+func providerDetectionMessage(cfg *engine.RunConfigFile, detected []engine.DetectedProvider) (string, bool) {
+	if len(detected) > 0 {
+		return "", false
+	}
+	apiOnlyKeys := apiBackedProviderKeys(cfg)
+	cliOnly := cfg != nil && len(cfg.LLM.Providers) > 0 && len(apiOnlyKeys) == 0
+	if cliOnly {
+		return "", false
+	}
+	if len(apiOnlyKeys) > 0 && len(apiOnlyKeys) < len(cfg.LLM.Providers) {
+		return fmt.Sprintf(
+			"no providers auto-detected from environment for api-backed providers: %s (set their API key env vars; cli-backed providers are unaffected)",
+			strings.Join(apiOnlyKeys, ", "),
+		), true
+	}
+	return "no providers auto-detected from environment (set API key env vars for your LLM providers)", true
+}
+
+func apiBackedProviderKeys(cfg *engine.RunConfigFile) []string {
+	if cfg == nil {
+		return nil
+	}
+	keys := make([]string, 0, len(cfg.LLM.Providers))
+	for key, providerCfg := range cfg.LLM.Providers {
+		if providerCfg.Backend != engine.BackendCLI {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func runConfigUsesCLIProviders(cfg *engine.RunConfigFile) bool {
