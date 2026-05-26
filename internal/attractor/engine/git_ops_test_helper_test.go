@@ -109,3 +109,7 @@ func (g *testGitOps) RemoveWorktree(repoPath, worktreeDir string) error {
 func (g *testGitOps) DiffStat(dir, fromSHA, toSHA string) (int, int, int, error) {
 	return gitutil.DiffStat(dir, fromSHA, toSHA)
 }
+
+func (g *testGitOps) DiffNameOnly(dir, baseRef string) ([]string, error) {
+	return gitutil.DiffNameOnly(dir, baseRef)
+}

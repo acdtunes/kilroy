@@ -115,3 +115,7 @@ func (g *GitHook) RemoveWorktree(repoPath, worktreeDir string) error {
 func (g *GitHook) DiffStat(dir, fromSHA, toSHA string) (filesChanged, insertions, deletions int, err error) {
 	return gitutil.DiffStat(dir, fromSHA, toSHA)
 }
+
+func (g *GitHook) DiffNameOnly(dir, baseRef string) ([]string, error) {
+	return gitutil.DiffNameOnly(dir, baseRef)
+}

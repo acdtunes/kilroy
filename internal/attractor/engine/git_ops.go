@@ -71,4 +71,10 @@ type GitOps interface {
 	// DiffStat returns the number of files changed, insertions, and deletions
 	// between two commits. Used for recording per-node diff statistics.
 	DiffStat(dir, fromSHA, toSHA string) (filesChanged, insertions, deletions int, err error)
+
+	// DiffNameOnly returns file paths changed between baseRef and HEAD in
+	// dir. Used by the empty-crafter no-op guard (require_source_changes)
+	// to filter out bookkeeping paths before invoking a fan-in node like
+	// a sling merge_node. See no_op_allowlist.go.
+	DiffNameOnly(dir, baseRef string) ([]string, error)
 }
