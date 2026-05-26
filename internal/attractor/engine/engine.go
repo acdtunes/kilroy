@@ -272,6 +272,15 @@ type Engine struct {
 	lastCheckpointSHA        string
 	terminalOutcomePersisted bool
 
+	// emptyCrafterTripped is set by checkEmptyCrafterGuard when a node
+	// opted into require_source_changes refused to invoke its handler
+	// because the run worktree contained only allowlisted bookkeeping
+	// diffs vs the run base. When set, runLoop terminates the run as
+	// FinalFail after the node's stage records the diagnostic outcome.
+	// See acd-city-4g9.
+	emptyCrafterTripped       bool
+	emptyCrafterTrippedNodeID string
+
 	// Deterministic failure cycle detection: tracks failure signatures across
 	// stages in the main loop. Never reset on success — signatures are keyed
 	// by nodeID so a successful node cannot collide with a failing one, and
@@ -923,6 +932,30 @@ func (e *Engine) runLoop(ctx context.Context, current string, completed []string
 		// Record git diff for this node if SHAs differ.
 		e.recordNodeDiff(node.ID, nodeRetries[node.ID]+1, beforeSHA, sha)
 
+		// Empty-crafter guard terminal check (acd-city-4g9): when a
+		// node's require_source_changes guard refused to invoke its
+		// handler because the worktree's diff vs base contained only
+		// allowlisted bookkeeping, terminate the run as FinalFail
+		// regardless of DAG routing. The guard tripping is a structural
+		// failure -- the upstream crafter delivered nothing -- and must
+		// not be silently absorbed by a terminal-targeted success edge.
+		if e.emptyCrafterTripped {
+			reason := EmptyCrafterDiagnostic
+			failedTurnID, _ := e.cxdbRunFailed(ctx, node.ID, sha, reason)
+			final := runtime.FinalOutcome{
+				Timestamp:         time.Now().UTC(),
+				Status:            runtime.FinalFail,
+				RunID:             e.Options.RunID,
+				FinalGitCommitSHA: sha,
+				FailureReason:     reason,
+				CXDBContextID:     cxdbContextID(e.CXDB),
+				CXDBHeadTurnID:    failedTurnID,
+			}
+			e.persistTerminalOutcome(ctx, final)
+			e.rundbRecordRunComplete(runtime.FinalFail, reason, sha)
+			return nil, fmt.Errorf("%s (node %s)", reason, e.emptyCrafterTrippedNodeID)
+		}
+
 		// Concurrent primitive: when the just-completed node is a
 		// concurrent.split, dispatch all outgoing edges as concurrent
 		// branches in the shared workspace and resume at the paired join.
@@ -1346,6 +1379,15 @@ func (e *Engine) executeNode(ctx context.Context, node *model.Node) (runtime.Out
 	// attempt left a status.json behind and the handler doesn't write a new one, we'd incorrectly
 	// treat the stale file as authoritative. Clear it before each attempt.
 	_ = os.Remove(filepath.Join(stageDir, "status.json"))
+	// Empty-crafter guard (acd-city-4g9): when a downstream fan-in node carries
+	// require_source_changes="true", refuse to invoke its handler if the run
+	// worktree's diff vs the run base SHA contains only allowlisted bookkeeping
+	// paths. Without this, a crafter no-op (e.g. only .beads/issues.jsonl changes)
+	// would silently be merged as "success" by the downstream node.
+	if guardOut, tripped := e.checkEmptyCrafterGuard(node); tripped {
+		_ = writeJSON(filepath.Join(stageDir, "status.json"), guardOut)
+		return guardOut, nil
+	}
 	if err := e.materializeStageInputs(ctx, node.ID); err != nil {
 		out := inputFailureOutcomeFromMaterializationError(err)
 		_ = writeJSON(filepath.Join(stageDir, "status.json"), out)
