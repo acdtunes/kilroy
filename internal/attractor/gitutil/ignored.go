@@ -25,12 +25,53 @@ func ListIgnoredFiles(dir string) ([]string, error) {
 	return files, nil
 }
 
+// ArtifactDirectorySegments is the shared source-of-truth list of path
+// segments that name build-artifact / toolchain-cache directories. Consumers:
+//   - CopyIgnoredFiles uses this to skip copying gitignored bloat (e.g.
+//     freshell/node_modules/...) into kilroy sling worktrees.
+//   - engine/input_materialization.go's isLikelyArtifactInputPath uses this
+//     to skip these paths when scanning for input references.
+//
+// Both consumers do segment-aware matching (any path segment hit is enough)
+// so nested instances like sub/node_modules/ are covered.
+var ArtifactDirectorySegments = []string{
+	"node_modules",
+	".pnpm-store",
+	".venv",
+	"venv",
+	"__pycache__",
+	".pytest_cache",
+	".cargo-target",
+	"target",
+	"dist",
+	"dist-info",
+	"build",
+	".next",
+}
+
 // alwaysExcludedIgnoredPrefixes is the default exclusion set for
-// CopyIgnoredFiles. These are run-scoped lineage directories owned by kilroy
-// itself; copying them into branch worktrees produces recursive nesting.
+// CopyIgnoredFiles using prefix matching (matches whole path-prefix, not
+// individual segments). Use this for paths whose exclusion is anchored to a
+// specific top-level location.
+//
+// .nwave/runs/, .ai/runs/      — run-scoped lineage owned by kilroy; copying
+//                                them into branch worktrees produces recursive
+//                                nesting.
+// .beads/dolt-server.          — operator's bd dolt runtime metadata (.pid,
+//                                .port, .lock, .log). Inheriting a stale pid
+//                                from the main checkout poisons the
+//                                worktree's dolt connectivity.
+// .beads/dolt/                 — operator's bd dolt data directory; per-
+//                                checkout runtime state.
+//
+// Segment-named build-artifact and toolchain-cache directories are NOT in
+// this list — they're covered by ArtifactDirectorySegments via segment-aware
+// matching.
 var alwaysExcludedIgnoredPrefixes = []string{
 	".nwave/runs/",
 	".ai/runs/",
+	".beads/dolt-server.",
+	".beads/dolt/",
 }
 
 // CopyIgnoredFiles copies all gitignored files from srcDir into dstDir,
@@ -39,10 +80,13 @@ var alwaysExcludedIgnoredPrefixes = []string{
 // file errors are silently skipped; the function returns an error only if the
 // ignored-file listing itself fails.
 //
-// alwaysExcludedIgnoredPrefixes are skipped unconditionally. Additional
-// caller-supplied excludePrefixes stack on top.
+// Paths are excluded if they match any of: alwaysExcludedIgnoredPrefixes
+// (whole-path prefix), caller-supplied excludePrefixes (whole-path prefix),
+// or have any path segment present in ArtifactDirectorySegments (segment-
+// aware — covers nested artifact dirs like sub/node_modules/...).
 //
-// Strategy per file (fast-path first, literal copy as universal fallback):
+// Strategy per file that survives exclusion (fast-path first, literal copy as
+// universal fallback):
 //   - macOS: clonefile(2) → APFS copy-on-write, O(1) regardless of file size.
 //     Mutating src post-copy does NOT affect dst (COW isolation).
 //   - Linux/other Unix: os.Link → hardlink, O(1). Source and destination
@@ -55,18 +99,10 @@ func CopyIgnoredFiles(srcDir, dstDir string, excludePrefixes ...string) error {
 	if err != nil {
 		return err
 	}
-	exclusions := append([]string{}, alwaysExcludedIgnoredPrefixes...)
-	exclusions = append(exclusions, excludePrefixes...)
+	prefixExclusions := append([]string{}, alwaysExcludedIgnoredPrefixes...)
+	prefixExclusions = append(prefixExclusions, excludePrefixes...)
 	for _, rel := range files {
-		relFwd := filepath.ToSlash(rel)
-		excluded := false
-		for _, pfx := range exclusions {
-			if strings.HasPrefix(relFwd, pfx) {
-				excluded = true
-				break
-			}
-		}
-		if excluded {
+		if hasExcludedPathPrefix(rel, prefixExclusions) || PathHasArtifactSegment(rel) {
 			continue
 		}
 		src := filepath.Join(srcDir, rel)
@@ -84,6 +120,39 @@ func CopyIgnoredFiles(srcDir, dstDir string, excludePrefixes ...string) error {
 		_ = materializeFile(src, dst, info.Mode())
 	}
 	return nil
+}
+
+// hasExcludedPathPrefix reports whether rel (in either OS-native or
+// forward-slash form) starts with any of the supplied whole-path prefixes.
+func hasExcludedPathPrefix(rel string, prefixes []string) bool {
+	relFwd := filepath.ToSlash(rel)
+	for _, pfx := range prefixes {
+		if strings.HasPrefix(relFwd, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// PathHasArtifactSegment reports whether any path segment in rel matches an
+// entry in ArtifactDirectorySegments. Segment-aware so
+// freshell/node_modules/foo.js is excluded even though the prefix is
+// freshell/, not node_modules/. Consumed by both CopyIgnoredFiles (skip
+// copying bloat) and engine/input_materialization.go's
+// isLikelyArtifactInputPath (skip scanning artifact paths for input refs).
+func PathHasArtifactSegment(rel string) bool {
+	normalized := filepath.ToSlash(filepath.Clean(rel))
+	if normalized == "" || normalized == "." {
+		return false
+	}
+	for _, seg := range strings.Split(normalized, "/") {
+		for _, art := range ArtifactDirectorySegments {
+			if seg == art {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // materializeFile places src at dst using the fastest available strategy
