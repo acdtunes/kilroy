@@ -15,9 +15,16 @@
 package engine
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/danshapiro/kilroy/internal/attractor/dot"
+	"github.com/danshapiro/kilroy/internal/attractor/model"
+	"github.com/danshapiro/kilroy/internal/attractor/runtime"
 )
 
 func TestDestHasUnsatisfiedParents_SingleParent_NotBlocked(t *testing.T) {
@@ -145,5 +152,155 @@ func TestDestHasUnsatisfiedParents_NilGraph_ReturnsFalse(t *testing.T) {
 	// Defensive: don't panic on a nil graph.
 	if destHasUnsatisfiedParents(nil, "x", "y", map[string]bool{}) {
 		t.Errorf("nil graph should return false (no-op)")
+	}
+}
+
+// orderRecordingBackend records the order in which agent nodes are invoked,
+// so a test can assert one node ran before another. Every node returns
+// StatusSuccess immediately.
+type orderRecordingBackend struct {
+	mu    sync.Mutex
+	order []string
+}
+
+func (b *orderRecordingBackend) Run(_ context.Context, _ *Execution, node *model.Node, _ string) (string, *runtime.Outcome, error) {
+	b.mu.Lock()
+	b.order = append(b.order, node.ID)
+	b.mu.Unlock()
+	return "ok", &runtime.Outcome{Status: runtime.StatusSuccess}, nil
+}
+
+func (b *orderRecordingBackend) snapshot() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]string, len(b.order))
+	copy(out, b.order)
+	return out
+}
+
+// slingTopologyDOT is the production acd sling DAG topology: start fans
+// out to BOTH sling_node and merge_node, and sling_node feeds merge_node
+// on success. Without the multi-parent guard applied to single-edge
+// selection, the engine would pick merge_node first (lexically 'm' < 's')
+// and skip sling_node entirely.
+const slingTopologyDOT = `
+digraph S {
+  graph [goal="tid sling topology"]
+  start [shape=Mdiamond]
+  exit  [shape=Msquare]
+  sling_node [shape=box, llm_provider=openai, llm_model=gpt-5.4, auto_status=true, prompt="craft"]
+  merge_node [shape=box, llm_provider=openai, llm_model=gpt-5.4, auto_status=true, prompt="merge"]
+
+  start      -> sling_node
+  start      -> merge_node
+  sling_node -> merge_node [condition="outcome=success"]
+  sling_node -> exit       [condition="outcome!=success"]
+  merge_node -> exit       [condition="outcome=success"]
+}
+`
+
+// TestRunLoop_SlingTidTopology_SlingRunsBeforeMerge exercises the
+// production acd sling DAG: start fans out to both sling_node and
+// merge_node, with sling_node also a prerequisite of merge_node. The
+// engine must (a) run sling_node first, (b) then run merge_node, (c)
+// then exit. The multi-parent guard must defer the start->merge_node
+// edge AND that filter result must drive selection — falling through
+// to resolveNextHop/selectNextEdge over the unfiltered edge set would
+// pick merge_node lexically and skip sling_node entirely.
+func TestRunLoop_SlingTidTopology_SlingRunsBeforeMerge(t *testing.T) {
+	repo := t.TempDir()
+	runCmd(t, repo, "git", "init")
+	runCmd(t, repo, "git", "config", "user.name", "tester")
+	runCmd(t, repo, "git", "config", "user.email", "tester@example.com")
+	seedFile(t, repo, "README.md", "hello\n")
+	runCmd(t, repo, "git", "add", "-A")
+	runCmd(t, repo, "git", "commit", "-m", "init")
+
+	backend := &orderRecordingBackend{}
+	logsRoot := t.TempDir()
+	eng := newReliabilityFixtureEngine(t, repo, logsRoot, "test-tid", []byte(slingTopologyDOT))
+	eng.AgentBackend = backend
+	gitops := &testGitOps{}
+	eng.GitOps = gitops
+	headSHA, err := gitops.HeadSHA(repo)
+	if err != nil {
+		t.Fatalf("HeadSHA: %v", err)
+	}
+	eng.baseSHA = headSHA
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	final, runErr := eng.runLoop(ctx, "start", nil, map[string]int{}, map[string]runtime.Outcome{})
+	if runErr != nil {
+		t.Fatalf("runLoop returned error: %v", runErr)
+	}
+	if final == nil || final.FinalStatus != runtime.FinalSuccess {
+		t.Fatalf("expected run to finish with FinalSuccess; got final=%+v", final)
+	}
+
+	order := backend.snapshot()
+	if len(order) != 2 {
+		t.Fatalf("expected both sling_node and merge_node to run exactly once each; got order=%v", order)
+	}
+	if order[0] != "sling_node" {
+		t.Errorf("expected sling_node to run first; got first=%q (full order=%v)", order[0], order)
+	}
+	if order[1] != "merge_node" {
+		t.Errorf("expected merge_node to run second; got second=%q (full order=%v)", order[1], order)
+	}
+}
+
+// TestRunLoop_NarrowedToOneEdge_SurvivorPickedOverLexicalWinner
+// isolates the selection decision: from `start` there are two
+// unconditional outgoing edges (start->merge_node and start->sling_node).
+// merge_node is the lexical winner ('m' < 's'). The multi-parent guard
+// must defer the start->merge_node edge (merge_node also has sling_node
+// as a not-yet-completed parent), narrowing the eligible-edge set to
+// {start->sling_node}. The engine must dispatch sling_node — the
+// filter survivor — not merge_node.
+func TestRunLoop_NarrowedToOneEdge_SurvivorPickedOverLexicalWinner(t *testing.T) {
+	repo := t.TempDir()
+	runCmd(t, repo, "git", "init")
+	runCmd(t, repo, "git", "config", "user.name", "tester")
+	runCmd(t, repo, "git", "config", "user.email", "tester@example.com")
+	seedFile(t, repo, "README.md", "hello\n")
+	runCmd(t, repo, "git", "add", "-A")
+	runCmd(t, repo, "git", "commit", "-m", "init")
+
+	backend := &orderRecordingBackend{}
+	logsRoot := t.TempDir()
+	eng := newReliabilityFixtureEngine(t, repo, logsRoot, "test-tid-narrow", []byte(slingTopologyDOT))
+	eng.AgentBackend = backend
+	gitops := &testGitOps{}
+	eng.GitOps = gitops
+	headSHA, err := gitops.HeadSHA(repo)
+	if err != nil {
+		t.Fatalf("HeadSHA: %v", err)
+	}
+	eng.baseSHA = headSHA
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	_, _ = eng.runLoop(ctx, "start", nil, map[string]int{}, map[string]runtime.Outcome{})
+
+	order := backend.snapshot()
+	if len(order) == 0 {
+		t.Fatalf("expected at least one agent node to run; got order=%v", order)
+	}
+	// The first agent node visited after start MUST be the filter survivor
+	// (sling_node), NOT the lexical winner of the unfiltered set (merge_node).
+	if order[0] != "sling_node" {
+		t.Errorf("expected sling_node (filter survivor) to be picked first; got %q (full order=%v)", order[0], order)
+	}
+}
+
+// seedFile writes a file into the test repo fixture so the initial commit
+// has substrate. Failures are fatal — this is fixture setup.
+func seedFile(t *testing.T, dir, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+		t.Fatalf("seed %s: %v", name, err)
 	}
 }

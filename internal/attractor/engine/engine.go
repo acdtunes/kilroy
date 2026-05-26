@@ -1031,11 +1031,10 @@ func (e *Engine) runLoop(ctx context.Context, current string, completed []string
 			// implicit fan-out from N → {A, B} where B has a second parent C (not
 			// yet run) would dispatch B prematurely — B's other prerequisite work
 			// hasn't happened. The dropped edges will fire naturally when their
-			// remaining parents complete (single-edge selection path). See
-			// acd-city-tjg for the freshell-acd-frontend Run 2 incident where
-			// implement_01_04 fan-out alongside implement_01_02 violated its
-			// 01-03 dependency.
+			// remaining parents complete (single-edge selection path).
+			multiParentFilterApplied := false
 			if len(allEdges) > 1 {
+				multiParentFilterApplied = true
 				completedSet := make(map[string]bool, len(completed))
 				for _, id := range completed {
 					completedSet[id] = true
@@ -1057,6 +1056,38 @@ func (e *Engine) runLoop(ctx context.Context, current string, completed []string
 					filtered = append(filtered, edge)
 				}
 				allEdges = filtered
+			}
+			// When the multi-parent filter narrows the eligible-edge set to
+			// exactly one edge, propagate that survivor directly as the next
+			// hop. Without this short-circuit, control would fall through to
+			// resolveNextHop / selectNextEdge below, which re-scans the
+			// UNFILTERED outgoing edges and applies the lexical tiebreak —
+			// causing the just-deferred branch to be picked anyway. Example:
+			// start->{sling_node, merge_node} where sling_node also feeds
+			// merge_node — the lexical winner (merge_node) is the deferred
+			// edge, and falling through would dispatch it anyway, skipping
+			// sling_node entirely.
+			if multiParentFilterApplied && len(allEdges) == 1 {
+				next := allEdges[0]
+				e.rundbRecordEdgeDecision(node.ID, next.To, next.Label(), next.Condition(), "multi_parent_filter_survivor")
+				e.appendProgress(map[string]any{
+					"event":            "edge_selected",
+					"from_node":        node.ID,
+					"to_node":          next.To,
+					"label":            next.Label(),
+					"condition":        next.Condition(),
+					"hop_source":       "multi_parent_filter",
+					"selection_method": "multi_parent_filter_survivor",
+				})
+				e.RunLog.Info("engine", "", "edge.selected", fmt.Sprintf("%s → %s (multi_parent_filter_survivor)", node.ID, next.To), map[string]any{
+					"from":      node.ID,
+					"to":        next.To,
+					"reason":    "multi_parent_filter_survivor",
+					"condition": next.Condition(),
+				})
+				e.incomingEdge = next
+				current = next.To
+				continue
 			}
 			if len(allEdges) > 1 {
 				joinID, joinErr := findJoinNode(e.Graph, allEdges)
