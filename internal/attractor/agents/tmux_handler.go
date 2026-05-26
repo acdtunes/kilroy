@@ -386,6 +386,60 @@ func emitTmuxPasteFailure(exec *engine.Execution, subtype, nodeID, toolName, ses
 	exec.Engine.AppendProgress(event)
 }
 
+// startRealtimeTailer spawns the agent-stream JSONL tailer that ticks the
+// engine's stall watchdog and forwards parsed AgentEvents into the RunLog
+// while the agent is still running. Returns a context.CancelFunc the
+// caller MUST invoke once the agent has finished (after tailDrainGrace)
+// so the tailer goroutine and its child watchers terminate. Returns nil
+// when no tailer is appropriate — three guard arms:
+//
+//   1. tmpl.StructuredOutput=false      — the tool does not emit a
+//                                         tail-able JSONL stream.
+//   2. exec.Engine.RunLog=nil           — nowhere to forward events.
+//   3. agentlog.LineParserForTool=nil   — no semantic conversion for
+//                                         this tool's wire shape; tailing
+//                                         would drop every line silently.
+//
+// Tail-directory resolution ladder (matches the legacy arm's prior wiring):
+//
+//   1. tmpl.LogLocator.TailDir(workDir, stageDir) when LogLocator is set
+//      and returns a non-empty path without error. Claude Code, codex,
+//      and opencode each pin this to their on-disk conversation log
+//      directory.
+//   2. filepath.Dir(agentOutputPath) as the fallback. Preserves prior
+//      behavior for any tool that redirects stdout to
+//      <stageDir>/agent_output.jsonl without registering a LogLocator.
+//
+// Shared by Execute's legacy arg-mode arm and runTmuxPasteArm. Before
+// extraction, runTmuxPasteArm had no real-time tailer at all — claude
+// runs (PromptMode="tmux_paste") went through the arm with the stall
+// watchdog silently un-ticked, so a healthy compute window indistinguishable
+// from a hung pane was reaped after the 10-minute hard ceiling.
+func (h *TmuxAgentHandler) startRealtimeTailer(ctx context.Context, tmpl *templates.Template, exec *engine.Execution, node *model.Node, agentOutputPath, stageDir string) context.CancelFunc {
+	if tmpl == nil || !tmpl.StructuredOutput {
+		return nil
+	}
+	if exec == nil || exec.Engine == nil || exec.Engine.RunLog == nil {
+		return nil
+	}
+	lineParser := agentlog.LineParserForTool(tmpl.Name)
+	if lineParser == nil {
+		return nil
+	}
+	tailDir := filepath.Dir(agentOutputPath)
+	if tmpl.LogLocator != nil {
+		if resolved, err := tmpl.LogLocator.TailDir(exec.WorktreeDir, stageDir); err == nil && resolved != "" {
+			tailDir = resolved
+		}
+	}
+	tailCtx, cancel := context.WithCancel(ctx)
+	go agentlog.TailJSONLDirectory(tailCtx, tailDir, lineParser, func(ev agentlog.AgentEvent) {
+		exec.Engine.RunLog.Info("agent", node.ID, ev.Type, ev.Message, ev.Data)
+		exec.Engine.TickStallWatchdog()
+	}, agentlog.TailConfig{PollInterval: 500 * time.Millisecond})
+	return cancel
+}
+
 // UsesFidelity implements engine.FidelityAwareHandler.
 func (h *TmuxAgentHandler) UsesFidelity() bool { return true }
 
@@ -557,39 +611,10 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 
 	// Start real-time log tailer if structured output is enabled.
 	// Emits agent events to RunLog as they appear, rather than waiting
-	// for completion. Works for any CLI tool that writes JSONL.
-	//
-	// Tail the directory containing the agent's structured output, not the
-	// agent_output.jsonl file: when the agent dispatches a Task subagent,
-	// the subagent writes its own JSONL alongside the parent. Tailing the
-	// directory recursively keeps the stall watchdog ticking during subagent
-	// activity.
-	//
-	// The directory is tool-specific: codex/opencode redirect stdout into
-	// <stageDir>/agent_output.jsonl so the stage dir is the right place to
-	// watch; claude is launched as a TUI and writes its JSONL into
-	// ~/.claude/projects/<encoded-workdir>/ instead. The template's
-	// LogLocator.TailDir resolves the right path. Fall back to the file's
-	// directory if the locator is missing or errors — preserves prior
-	// behavior for any tool without a locator.
-	var tailCancel context.CancelFunc
-	if tmpl.StructuredOutput && exec.Engine != nil && exec.Engine.RunLog != nil {
-		lineParser := agentlog.LineParserForTool(tmpl.Name)
-		if lineParser != nil {
-			tailCtx, cancel := context.WithCancel(ctx)
-			tailCancel = cancel
-			tailDir := filepath.Dir(agentOutputPath)
-			if tmpl.LogLocator != nil {
-				if resolved, err := tmpl.LogLocator.TailDir(exec.WorktreeDir, stageDir); err == nil && resolved != "" {
-					tailDir = resolved
-				}
-			}
-			go agentlog.TailJSONLDirectory(tailCtx, tailDir, lineParser, func(ev agentlog.AgentEvent) {
-				exec.Engine.RunLog.Info("agent", node.ID, ev.Type, ev.Message, ev.Data)
-				exec.Engine.TickStallWatchdog()
-			}, agentlog.TailConfig{PollInterval: 500 * time.Millisecond})
-		}
-	}
+	// for completion. Works for any CLI tool that writes JSONL. Shared
+	// with the tmux_paste arm via startRealtimeTailer so both dispatch
+	// branches tick the stall watchdog identically.
+	tailCancel := h.startRealtimeTailer(ctx, tmpl, exec, node, agentOutputPath, stageDir)
 
 	// Determine timeout.
 	timeout := h.Timeout
@@ -995,6 +1020,20 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 	// a paste because they consume input via PTY events, not raw stdin
 	// reads, so this is safe.
 	_ = h.Tmux.SendKeys(sessionName, "C-d")
+	// Start the real-time agent-stream tailer. Without this, the stall
+	// watchdog receives no progress signal across the agent's compute
+	// window and a long but healthy claude run looks identical to a hung
+	// pane — the wall-clock ceiling reaps it before it can complete.
+	// Helper is shared with the legacy arg-mode arm (see startRealtimeTailer).
+	// For tmux_paste there is no stdout redirection so agentOutputPath
+	// is purely the fallback anchor for filepath.Dir; the LogLocator
+	// (e.g. ClaudeLogLocator → ~/.claude/projects/<encoded-workdir>/)
+	// is what produces the real tail dir for Claude tmux_paste runs.
+	tailAgentOutputPath := ""
+	if stageDir != "" {
+		tailAgentOutputPath = filepath.Join(stageDir, "agent_output.jsonl")
+	}
+	tailCancel := h.startRealtimeTailer(ctx, tmpl, exec, node, tailAgentOutputPath, stageDir)
 	// Race loop (waitForStatusFile) — see ADDENDUM-handler-race-loop.md.
 	// 5 mutually exclusive resolutions delegated to a dedicated helper.
 	overallTimeout := resolveOverallTimeout(h.Timeout)
@@ -1030,6 +1069,15 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 				"grace":   tmpl.PostSentinelGrace.String(),
 			})
 		}
+	}
+	// Stop the real-time agent-stream tailer before tearing down the
+	// session. Mirrors the legacy arm's drain-then-cancel ordering: a
+	// brief sleep gives the 500ms tailer poll a chance to pick up the
+	// final burst of agent events written between sentinel-write and
+	// our wait-loop exit.
+	if tailCancel != nil {
+		time.Sleep(tailDrainGrace)
+		tailCancel()
 	}
 	capturedOutput, _ := h.Tmux.CaptureOutput(sessionName, 0)
 	if stageDir != "" && strings.TrimSpace(capturedOutput) != "" {
