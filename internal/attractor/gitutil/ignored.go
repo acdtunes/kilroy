@@ -41,6 +41,15 @@ var alwaysExcludedIgnoredPrefixes = []string{
 //
 // alwaysExcludedIgnoredPrefixes are skipped unconditionally. Additional
 // caller-supplied excludePrefixes stack on top.
+//
+// Strategy per file (fast-path first, literal copy as universal fallback):
+//   - macOS: clonefile(2) → APFS copy-on-write, O(1) regardless of file size.
+//     Mutating src post-copy does NOT affect dst (COW isolation).
+//   - Linux/other Unix: os.Link → hardlink, O(1). Source and destination
+//     share an inode, so editing one is visible from the other; callers
+//     downstream must treat dst as read-only or replace-on-write (which is
+//     what kilroy worktrees do — they overwrite files, never edit in place).
+//   - Windows / cross-device / unsupported fs: literal io.Copy fallback.
 func CopyIgnoredFiles(srcDir, dstDir string, excludePrefixes ...string) error {
 	files, err := ListIgnoredFiles(srcDir)
 	if err != nil {
@@ -72,12 +81,32 @@ func CopyIgnoredFiles(srcDir, dstDir string, excludePrefixes ...string) error {
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			continue
 		}
-		_ = copyFileMode(src, dst, info.Mode())
+		_ = materializeFile(src, dst, info.Mode())
 	}
 	return nil
 }
 
-func copyFileMode(src, dst string, mode fs.FileMode) error {
+// materializeFile places src at dst using the fastest available strategy
+// for the current OS, falling back to a literal byte copy on any failure.
+// Mode is normalized after the operation to preserve permissions across
+// every code path.
+func materializeFile(src, dst string, mode fs.FileMode) error {
+	// Best-effort remove of any pre-existing dst — clonefile and link
+	// both require dst to not exist.
+	_ = os.Remove(dst)
+	if err := fastCopy(src, dst); err == nil {
+		// Normalize permissions. clonefile preserves mode but hardlinks
+		// share inode mode with src; explicit chmod keeps both paths
+		// consistent with the literal-copy contract.
+		_ = os.Chmod(dst, mode.Perm())
+		return nil
+	}
+	return literalCopy(src, dst, mode)
+}
+
+// literalCopy is the portable fallback: read every byte from src, write
+// to dst, honoring the requested mode at create-time.
+func literalCopy(src, dst string, mode fs.FileMode) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -90,4 +119,11 @@ func copyFileMode(src, dst string, mode fs.FileMode) error {
 	defer out.Close()
 	_, err = io.Copy(out, in)
 	return err
+}
+
+// copyFileMode is retained as an internal alias of literalCopy for any
+// future caller that wants the explicit "no fast-path, just bytes"
+// contract; current callers go through materializeFile.
+func copyFileMode(src, dst string, mode fs.FileMode) error {
+	return literalCopy(src, dst, mode)
 }
