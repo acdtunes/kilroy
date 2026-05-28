@@ -261,6 +261,14 @@ type Engine struct {
 	activeBranchRevision       string
 	currentInputManifestPath   string
 
+	// ParallelBranchKey is set on sub-engines spawned by dispatchParallelBranches
+	// (parallel_handlers.go runBranch). It carries pass<N>-<NN>-<key> so the
+	// tmux handler can disambiguate session names across concurrent siblings
+	// converging on a shared downstream node. Empty on the top-level engine and
+	// on any single-engine traversal — buildSessionName's legacy behavior is
+	// preserved when this is empty. See acd-city-6p0v Bug 1.
+	ParallelBranchKey string
+
 	warningsMu sync.Mutex
 	Warnings   []string
 
@@ -1100,7 +1108,16 @@ func (e *Engine) runLoop(ctx context.Context, current string, completed []string
 						Engine:      e,
 						Artifacts:   e.Artifacts,
 					}
-					results, baseSHA, dispatchErr := dispatchParallelBranches(ctx, exec, node.ID, allEdges, joinID)
+					// acd-city-6p0v Bug 2: route the implicit fan-out through
+					// the policy-aware dispatcher so the shape=box default of
+					// fail_fast can cancel in-flight siblings the moment any
+					// branch fails. Explicit error_policy attrs on `node`
+					// still win; non-box joins still default to "continue".
+					implicitEP := effectiveErrorPolicy(e.Graph, node, joinID)
+					results, baseSHA, dispatchErr := dispatchParallelBranchesWithPolicy(
+						ctx, exec, node.ID, allEdges, joinID,
+						joinWaitAll, implicitEP, node,
+					)
 					if dispatchErr != nil {
 						return nil, dispatchErr
 					}

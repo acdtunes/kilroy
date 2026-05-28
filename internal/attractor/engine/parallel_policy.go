@@ -60,6 +60,34 @@ func parallelPolicies(node *model.Node) (joinPolicy, errorPolicy) {
 	return jp, ep
 }
 
+// effectiveErrorPolicy returns the error_policy that should govern a fan-out
+// from sourceNode whose branches converge on joinID. Resolution order:
+//
+//  1. Explicit "error_policy" attribute on sourceNode (user opt-in always
+//     wins — operators may deliberately use "continue" for independent
+//     migrations where one failure must not abort the rest).
+//  2. When the join node is shape=box (treated as manual_box_fan_in by
+//     classifyJoinMergeMode), default to fail_fast: a failed branch
+//     cancels in-flight siblings so they don't keep consuming real LLM
+//     tokens against a base that one branch already poisoned. This is
+//     the acd-city-6p0v Bug 2 companion fix — the topology where a
+//     failed parent's downstream consumer was dispatched in every
+//     sibling branch.
+//  3. Otherwise (e.g. tripleoctagon parallel.fan_in joins), preserve the
+//     historical "continue" default so fan-in handlers can still
+//     evaluate partial outcomes.
+func effectiveErrorPolicy(g *model.Graph, sourceNode *model.Node, joinID string) errorPolicy {
+	if sourceNode != nil {
+		if explicit := strings.TrimSpace(sourceNode.Attr("error_policy", "")); explicit != "" {
+			return parseErrorPolicy(explicit)
+		}
+	}
+	if classifyJoinMergeMode(g, joinID) == parallelMergeModeManualBox {
+		return errPolicyFailFast
+	}
+	return errPolicyContinue
+}
+
 // evaluateJoinPolicy determines the aggregate outcome given branch results
 // and the configured join policy. This runs after all branches complete
 // (or after early termination for fail_fast/first_success).

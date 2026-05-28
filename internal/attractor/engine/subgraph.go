@@ -5,8 +5,49 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/danshapiro/kilroy/internal/attractor/model"
 	"github.com/danshapiro/kilroy/internal/attractor/runtime"
 )
+
+// ancestorsOf returns the set of nodes from which startNodeID is
+// reachable by following outgoing edges (i.e. startNodeID and every node
+// that has a directed path INTO it). Used by runSubgraphUntil to
+// distinguish UPSTREAM parents of a multi-parent node (in the ancestor
+// set — guaranteed complete because the engine traversed them before
+// entering this subgraph) from SIBLING parents (outside the ancestor
+// set — running in some other branch, still pending). Cycles are
+// handled naturally: a node B that participates in `a -> b -> a` is in
+// a's ancestor set because b -> a establishes a path.
+//
+// Without this distinction the multi-parent guard would block legitimate
+// cycle re-entries (start -> a; a -> b; b -> a — re-entering a from b
+// would see "start" as an unsatisfied parent), and also waving through
+// genuine sibling-join targets that happen to be unreachable forward
+// from the subgraph entry but were dispatched as parallel siblings by
+// the top-level engine.
+func ancestorsOf(g *model.Graph, startNodeID string) map[string]bool {
+	ancestors := map[string]bool{}
+	if g == nil || strings.TrimSpace(startNodeID) == "" {
+		return ancestors
+	}
+	queue := []string{startNodeID}
+	ancestors[startNodeID] = true
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		for _, e := range g.Incoming(current) {
+			if e == nil {
+				continue
+			}
+			if ancestors[e.From] {
+				continue
+			}
+			ancestors[e.From] = true
+			queue = append(queue, e.From)
+		}
+	}
+	return ancestors
+}
 
 // runSubgraphUntil executes a subgraph starting at startNodeID and stops when the next hop would enter stopNodeID.
 // The stop node itself is not executed. This is used to run parallel branches up to a shared fan-in node.
@@ -28,6 +69,14 @@ func runSubgraphUntil(ctx context.Context, eng *Engine, startNodeID, stopNodeID 
 	nodeRetries := map[string]int{}
 	nodeVisits := map[string]int{}
 	visitLimit := maxNodeVisits(eng.Graph)
+
+	// Ancestor set of the subgraph entry. Used by the multi-parent guard
+	// below to distinguish UPSTREAM parents (guaranteed complete by the
+	// top-level engine before this subgraph began) from SIBLING parents
+	// (running in another branch, still pending). Cycle parents (a node
+	// that participates in a cycle THROUGH startNodeID) are correctly
+	// included.
+	subgraphAncestors := ancestorsOf(eng.Graph, startNodeID)
 
 	var lastNode string
 	var lastOutcome runtime.Outcome
@@ -196,6 +245,47 @@ func runSubgraphUntil(ctx context.Context, eng *Engine, startNodeID, stopNodeID 
 			}, nil
 		}
 		if strings.TrimSpace(stopNodeID) != "" && next.To == stopNodeID {
+			return parallelBranchResult{
+				HeadSHA:    headSHA,
+				LastNodeID: lastNode,
+				Outcome:    lastOutcome,
+				Completed:  completed,
+			}, nil
+		}
+		// Multi-parent guard (mirrors engine.go:1047): the top-level runLoop
+		// drops fan-out edges whose destination has parents outside the
+		// just-completed set, so a multi-parent join only fires once its
+		// other prerequisites complete. Without the same guard here, a
+		// parallel sub-engine that hits a multi-parent join would dispatch
+		// it locally — duplicating downstream work across every sibling
+		// branch and racing on shared state. See acd-city-6p0v Bug 2.
+		//
+		// The "completed set" passed to destHasUnsatisfiedParents includes
+		// both this branch's progress AND every node UPSTREAM of the
+		// subgraph entry (those are not in subgraphReachable). Upstream
+		// nodes are guaranteed complete by the top-level engine before the
+		// subgraph began — otherwise the engine wouldn't have entered the
+		// subgraph. Without this distinction, legitimate cycles
+		// (start -> a; a -> b; b -> a) would deadlock here because the
+		// guard would see "start" as an unsatisfied parent on re-entry.
+		completedSet := make(map[string]bool, len(completed))
+		for _, id := range completed {
+			completedSet[id] = true
+		}
+		// Upstream parents (in subgraphAncestors but not in this branch's
+		// progress) were completed by the top-level engine before the
+		// subgraph began — mark them satisfied so the guard fires only on
+		// genuine SIBLING parents that are still pending elsewhere.
+		for nodeID := range subgraphAncestors {
+			completedSet[nodeID] = true
+		}
+		if destHasUnsatisfiedParents(eng.Graph, next.To, node.ID, completedSet) {
+			eng.appendProgress(map[string]any{
+				"event":       "subgraph_multi_parent_deferred",
+				"source_node": node.ID,
+				"to_node":     next.To,
+				"reason":      "destination has unsatisfied sibling parent(s) inside this subgraph; deferring to top-level engine",
+			})
 			return parallelBranchResult{
 				HeadSHA:    headSHA,
 				LastNodeID: lastNode,

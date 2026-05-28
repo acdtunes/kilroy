@@ -126,7 +126,12 @@ func (h *ParallelHandler) Execute(ctx context.Context, exec *Execution, node *mo
 	}
 
 	// Spec §4.8: read join_policy and error_policy from node attributes.
-	jp, ep := parallelPolicies(node)
+	// effectiveErrorPolicy applies the acd-city-6p0v Bug 2 companion: when
+	// the fan-out has no explicit error_policy and converges on a shape=box
+	// join, default to fail_fast so a failed branch cancels in-flight
+	// siblings.
+	jp, _ := parallelPolicies(node)
+	ep := effectiveErrorPolicy(exec.Graph, node, joinID)
 
 	// Spec §9.6: emit ParallelStarted CXDB event.
 	parallelStart := time.Now()
@@ -466,6 +471,9 @@ func (h *ParallelHandler) runBranch(ctx context.Context, exec *Execution, parall
 		InputReferenceInferer:      exec.Engine.InputReferenceInferer,
 		InputInferenceCache:        copyInferredReferenceCache(exec.Engine.InputInferenceCache),
 		InputSourceTargetMap:       copyStringStringMap(exec.Engine.InputSourceTargetMap),
+		// pass{N}-{NN}-{key} disambiguates tmux session names across siblings.
+		// See acd-city-6p0v Bug 1 (and buildSessionName above).
+		ParallelBranchKey: fmt.Sprintf("pass%d-%02d-%s", passNum, idx+1, key),
 	}
 	if exec.Engine.CXDB != nil {
 		if fork, err := exec.Engine.CXDB.ForkFromHead(ctx); err == nil {

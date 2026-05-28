@@ -598,12 +598,15 @@ func (h *TmuxAgentHandler) Execute(ctx context.Context, exec *engine.Execution, 
 	// Build prompt from node attributes (worktree preamble + prompt or label).
 	prompt := buildAgentPrompt(node, exec.WorktreeDir)
 
-	// Session name: kilroy-{runID}-{nodeID} (unique per node execution).
+	// Session name: kilroy-{runID}-{nodeID}[-{branchSuffix}] (unique per node
+	// execution AND per parallel branch, when applicable).
 	runID := ""
+	branchSuffix := ""
 	if exec != nil && exec.Engine != nil {
 		runID = exec.Engine.Options.RunID
+		branchSuffix = exec.Engine.ParallelBranchKey
 	}
-	sessionName := buildSessionName(runID, node.ID)
+	sessionName := buildSessionName(runID, node.ID, branchSuffix)
 
 	// Build environment variables.
 	env := buildTmuxAgentEnv(tmpl, exec, node.ID)
@@ -820,10 +823,12 @@ func (h *TmuxAgentHandler) runTmuxPasteArm(ctx context.Context, exec *engine.Exe
 	// registry.go). Derive locally instead of accepting a redundant param.
 	toolName := tmpl.Name
 	runID := ""
+	branchSuffix := ""
 	if exec != nil && exec.Engine != nil {
 		runID = exec.Engine.Options.RunID
+		branchSuffix = exec.Engine.ParallelBranchKey
 	}
-	sessionName := buildSessionName(runID, node.ID)
+	sessionName := buildSessionName(runID, node.ID, branchSuffix)
 	env := buildTmuxAgentEnv(tmpl, exec, node.ID)
 	workDir := ""
 	if exec != nil {
@@ -2055,12 +2060,26 @@ func buildAgentPrompt(node *model.Node, workDir string) string {
 }
 
 // buildSessionName creates a unique tmux session name for a node execution.
-func buildSessionName(runID, nodeID string) string {
+//
+// When the optional branchSuffix is non-empty, it is appended to the session
+// name to disambiguate concurrent invocations of the same (runID, nodeID) by
+// distinct parallel branches. Without this, fan-out topologies where N
+// parents converge on a multi-parent join would all compute the same session
+// name (kilroy-<runID>-<nodeID>), tmux would reject the duplicate, and the
+// engine would classify the failure as transient_infra and retry —
+// deterministically re-racing the same name. See acd-city-6p0v Bug 1.
+//
+// Callers that are not inside a parallel branch (single-engine path) pass
+// no suffix and get the legacy two-arg name unchanged.
+func buildSessionName(runID, nodeID string, branchSuffix ...string) string {
 	name := "kilroy"
 	if runID != "" {
 		name += "-" + runID
 	}
 	name += "-" + nodeID
+	if len(branchSuffix) > 0 && strings.TrimSpace(branchSuffix[0]) != "" {
+		name += "-" + strings.TrimSpace(branchSuffix[0])
+	}
 	// Truncate and sanitize for tmux.
 	if len(name) > 128 {
 		name = name[:128]
