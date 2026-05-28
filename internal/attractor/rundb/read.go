@@ -7,9 +7,23 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/danshapiro/kilroy/internal/attractor/procutil"
 )
+
+// runOwnershipLockFile is the name of the per-run lock file written under
+// logs_root by the engine when it acquires ownership of a run. Mirrors
+// engine.runOwnershipLockFile; kept as a local const so rundb does not
+// depend on engine. Keep in sync if the engine ever renames it.
+const runOwnershipLockFile = "run.lock.json"
+
+// pidAliveFunc reports whether the given OS process is alive. Indirected
+// through a package variable so tests can deterministically simulate
+// dead/alive PIDs without depending on PID assignment on the test host.
+var pidAliveFunc = procutil.PIDAlive
 
 // RunSummary is a read-only view of a run for listing and status display.
 type RunSummary struct {
@@ -160,7 +174,13 @@ func (d *DB) PruneRuns(f PruneFilter) (int, error) {
 }
 
 func (d *DB) pruneOrphans() (int, error) {
-	rows, err := d.db.Query("SELECT run_id, logs_root FROM runs WHERE status IN ('success', 'fail', 'canceled')")
+	// Include 'running' status: a run whose process was SIGKILLed (or whose
+	// host crashed) never transitions out of 'running', so the registry
+	// row persists forever. Such rows block downstream dedup checks
+	// (e.g., acd sling's checkInflightSling). The PID-liveness check
+	// below distinguishes a genuinely live run from a dead-but-running
+	// ghost.
+	rows, err := d.db.Query("SELECT run_id, logs_root, status FROM runs WHERE status IN ('success', 'fail', 'canceled', 'running')")
 	if err != nil {
 		return 0, err
 	}
@@ -168,14 +188,23 @@ func (d *DB) pruneOrphans() (int, error) {
 
 	var orphanIDs []string
 	for rows.Next() {
-		var runID, logsRoot string
-		if err := rows.Scan(&runID, &logsRoot); err != nil {
+		var runID, logsRoot, status string
+		if err := rows.Scan(&runID, &logsRoot, &status); err != nil {
 			continue
 		}
 		if strings.TrimSpace(logsRoot) == "" {
 			continue
 		}
 		if _, err := fileInfoStat(logsRoot); err != nil {
+			// logs_root is gone -- definitely orphaned regardless of status.
+			orphanIDs = append(orphanIDs, runID)
+			continue
+		}
+		// logs_root still exists. If the run is recorded as still
+		// running, verify the owning process is alive via run.lock.json.
+		// A dead PID (or a missing/unreadable lock file) means the
+		// process is gone and the row is orphaned.
+		if status == "running" && !runProcessAlive(logsRoot) {
 			orphanIDs = append(orphanIDs, runID)
 		}
 	}
@@ -591,4 +620,23 @@ var fileInfoStat = defaultFileInfoStat
 
 func defaultFileInfoStat(path string) (any, error) {
 	return os.Stat(path)
+}
+
+// runProcessAlive returns true iff logs_root contains a readable
+// run.lock.json whose recorded PID is still alive. A missing or
+// malformed lock file is treated as "not alive" so the registry row
+// can be reaped: there is no live owner to corrupt.
+func runProcessAlive(logsRoot string) bool {
+	lockPath := filepath.Join(logsRoot, runOwnershipLockFile)
+	b, err := os.ReadFile(lockPath)
+	if err != nil {
+		return false
+	}
+	var rec struct {
+		PID int `json:"pid"`
+	}
+	if err := json.Unmarshal(b, &rec); err != nil || rec.PID <= 0 {
+		return false
+	}
+	return pidAliveFunc(rec.PID)
 }

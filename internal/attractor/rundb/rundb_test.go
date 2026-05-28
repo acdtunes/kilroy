@@ -2,6 +2,7 @@
 package rundb
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -252,6 +253,112 @@ func TestPruneRuns_Orphans(t *testing.T) {
 	run, _ = db.GetRun("orphan")
 	if run != nil {
 		t.Fatal("orphan run was not pruned")
+	}
+}
+
+// writeLockFile is a test helper that writes a run.lock.json file with the
+// given PID into logsRoot. Mirrors the on-disk format engine writes.
+func writeLockFile(t *testing.T, logsRoot string, pid int) {
+	t.Helper()
+	lockPath := filepath.Join(logsRoot, runOwnershipLockFile)
+	payload := []byte(fmt.Sprintf(`{"pid":%d}`+"\n", pid))
+	if err := os.WriteFile(lockPath, payload, 0o644); err != nil {
+		t.Fatalf("write lock file: %v", err)
+	}
+}
+
+// withPIDAliveCheck swaps the package-level PID liveness check for the
+// duration of a test. Used to make tests deterministic regardless of
+// which PIDs happen to be alive on the test host.
+func withPIDAliveCheck(t *testing.T, fn func(int) bool) {
+	t.Helper()
+	prev := pidAliveFunc
+	pidAliveFunc = fn
+	t.Cleanup(func() { pidAliveFunc = prev })
+}
+
+// Behavior: a run recorded as "running" whose owning process is dead
+// (PID not alive) MUST be pruned with --orphans. This is the bug from
+// acd-city-blrc: killed-with-SIGKILL runs leave a status='running'
+// row forever, blocking downstream dedup checks.
+func TestPruneRuns_Orphans_RunningRunWithDeadPID_IsPruned(t *testing.T) {
+	db := openTestDB(t)
+	logsRoot := t.TempDir()
+	const deadPID = 999999
+	writeLockFile(t, logsRoot, deadPID)
+	withPIDAliveCheck(t, func(pid int) bool { return pid != deadPID })
+
+	_ = db.InsertRun(RunRecord{
+		RunID:     "ghost",
+		Status:    "running",
+		LogsRoot:  logsRoot,
+		StartedAt: time.Now(),
+	})
+
+	n, err := db.PruneRuns(PruneFilter{Orphans: true})
+	if err != nil {
+		t.Fatalf("PruneRuns: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("pruned %d, want 1", n)
+	}
+	if run, _ := db.GetRun("ghost"); run != nil {
+		t.Fatal("running-with-dead-PID run should be pruned")
+	}
+}
+
+// Behavior: a run recorded as "running" whose owning process is still
+// alive MUST be left alone (pruning it would corrupt an active run).
+func TestPruneRuns_Orphans_RunningRunWithAlivePID_IsPreserved(t *testing.T) {
+	db := openTestDB(t)
+	logsRoot := t.TempDir()
+	const alivePID = 42
+	writeLockFile(t, logsRoot, alivePID)
+	withPIDAliveCheck(t, func(pid int) bool { return pid == alivePID })
+
+	_ = db.InsertRun(RunRecord{
+		RunID:     "live",
+		Status:    "running",
+		LogsRoot:  logsRoot,
+		StartedAt: time.Now(),
+	})
+
+	n, err := db.PruneRuns(PruneFilter{Orphans: true})
+	if err != nil {
+		t.Fatalf("PruneRuns: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("pruned %d, want 0 (live run must not be touched)", n)
+	}
+	if run, _ := db.GetRun("live"); run == nil {
+		t.Fatal("running-with-alive-PID run must not be pruned")
+	}
+}
+
+// Behavior: a run recorded as "running" whose logs_root exists but
+// has no run.lock.json (process never wrote one, or released cleanly
+// but DB update was lost) MUST be treated as orphan.
+func TestPruneRuns_Orphans_RunningRunWithMissingLockFile_IsPruned(t *testing.T) {
+	db := openTestDB(t)
+	logsRoot := t.TempDir() // exists but no lock file inside
+	withPIDAliveCheck(t, func(pid int) bool { return true })
+
+	_ = db.InsertRun(RunRecord{
+		RunID:     "nolock",
+		Status:    "running",
+		LogsRoot:  logsRoot,
+		StartedAt: time.Now(),
+	})
+
+	n, err := db.PruneRuns(PruneFilter{Orphans: true})
+	if err != nil {
+		t.Fatalf("PruneRuns: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("pruned %d, want 1", n)
+	}
+	if run, _ := db.GetRun("nolock"); run != nil {
+		t.Fatal("running-run-without-lock-file should be pruned")
 	}
 }
 
